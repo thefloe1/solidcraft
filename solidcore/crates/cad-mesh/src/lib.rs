@@ -146,6 +146,23 @@ impl Mesh {
         self.tri_face.push(face);
     }
 
+    /// Append `other`'s surface: its positions, normals, triangles and face labels, its corners
+    /// renumbered after this mesh's own. Its edges are left out. `false`, with nothing appended,
+    /// when the two have more positions than an index can name.
+    pub fn append_surface(&mut self, other: Mesh) -> bool {
+        let total = self.positions.len().saturating_add(other.positions.len());
+        let (Ok(base), Ok(_)) = (u32::try_from(self.positions.len()), u32::try_from(total)) else {
+            return false;
+        };
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        let renumbered = |t: [u32; 3]| t.map(|corner| corner.saturating_add(base));
+        self.triangles
+            .extend(other.triangles.into_iter().map(renumbered));
+        self.tri_face.extend(other.tri_face);
+        true
+    }
+
     /// Keep and relabel triangles by source face. On error both buffers stay intact.
     pub fn remap_faces<E>(
         &mut self,
@@ -291,6 +308,22 @@ mod tests {
             sides.iter().any(|s| *s == [c, a] || *s == [a, c]),
             "the shared diagonal"
         );
+    }
+
+    #[test]
+    fn an_appended_surface_is_renumbered() {
+        let [a, b, c] = [0.0, 1.0, 2.0].map(|x| Vec3::new(x, x * x, 0.0));
+        let one = Mesh {
+            positions: vec![a, b, c],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![4],
+            ..Mesh::default()
+        };
+        let mut two = one.clone();
+        assert!(two.append_surface(one));
+        assert_eq!(two.positions, [a, b, c, a, b, c]);
+        assert_eq!(two.triangles, [[0, 1, 2], [3, 4, 5]]);
+        assert_eq!(two.tri_face, [4, 4]);
     }
 
     #[test]

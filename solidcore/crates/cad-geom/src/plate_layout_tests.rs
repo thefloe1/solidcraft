@@ -314,6 +314,37 @@ fn clip_half_plane_of_a_square() {
     assert_eq!(clip_half_plane(&sq, v(5.0, 0.0), v(0.0, 0.0)), sq);
 }
 
+/// A U whose two arms cross the line comes back as two loops, one per arm, each simple; a
+/// square as one, as `clip_half_plane` gives it.
+#[test]
+fn clip_half_plane_parts_of_a_u() {
+    // A U, open at the top: arms x 0..2 and 8..10 from y 0 to 10, joined below y 2.
+    let pts = [
+        v(0.0, 0.0),
+        v(10.0, 0.0),
+        v(10.0, 10.0),
+        v(8.0, 10.0),
+        v(8.0, 2.0),
+        v(2.0, 2.0),
+        v(2.0, 10.0),
+        v(0.0, 10.0),
+    ];
+    let u = Loop2::polygon(&pts);
+    // Keep y >= 5: the two arm tops.
+    let parts = clip_half_plane_parts(&u, v(0.0, 5.0), v(0.0, -1.0));
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    for part in &parts {
+        assert!(part.is_closed(1e-9), "{part:?}");
+        assert!((part.signed_area().abs() - 10.0).abs() < 1e-9, "{part:?}");
+    }
+    let one = clip_half_plane(&u, v(0.0, 5.0), v(0.0, -1.0));
+    assert!((one.signed_area().abs() - 20.0).abs() < 1e-9);
+    let sq = clip_half_plane_parts(&square(0.0, 10.0), v(5.0, 0.0), v(1.0, 0.0));
+    assert_eq!(sq.len(), 1);
+    assert!((sq[0].signed_area() - 50.0).abs() < 1e-12);
+    assert!(clip_half_plane_parts(&square(0.0, 10.0), v(-1.0, 0.0), v(1.0, 0.0)).is_empty());
+}
+
 const CUT: CornerCut = CornerCut {
     cutback: 1.0,
     max_angle: 170.0 * PI / 180.0,

@@ -410,6 +410,140 @@ pub fn clip_half_plane(boundary: &Loop2, origin: Vec2, normal: Vec2) -> Loop2 {
     clipped
 }
 
+/// The part of `boundary` on the kept side of the line, as [`clip_half_plane`] keeps it, but as one
+/// simple loop per lobe: a concave boundary whose kept side has several parts comes back as that
+/// many loops. The runs of kept pieces start and end on the line; sorted along it, those ends pair
+/// up (first with second, third with fourth, ...) into the stretches of the line that close the
+/// lobes. Lobes that bound no area are left out. When the ends do not pair up as a simple boundary
+/// gives them (a boundary that crosses itself), the one loop [`clip_half_plane`] gives is returned.
+#[must_use]
+pub fn clip_half_plane_parts(boundary: &Loop2, origin: Vec2, normal: Vec2) -> Vec<Loop2> {
+    let whole = clip_half_plane(boundary, origin, normal);
+    if whole.segs.is_empty() {
+        return Vec::new();
+    }
+    let unit = normal / normal.length();
+    if !unit.x.is_finite() || !unit.y.is_finite() {
+        return vec![whole];
+    }
+    let mut kept = Vec::new();
+    for seg in &boundary.segs {
+        let ts = line_crossings(seg, origin, unit);
+        let starts = std::iter::once(0.0).chain(ts.iter().copied());
+        let ends = ts.iter().copied().chain(std::iter::once(1.0));
+        for (t0, t1) in starts.zip(ends) {
+            let side = [0.25, 0.5, 0.75]
+                .iter()
+                .map(|&f| (seg.point_at(t0 + (t1 - t0) * f) - origin).dot(unit))
+                .fold(f64::NEG_INFINITY, f64::max);
+            if side <= EPS {
+                kept.push(seg_piece(seg, t0, t1));
+            }
+        }
+    }
+    let n = kept.len();
+    let gap = |i: usize| match (kept.get(i), kept.get((i + 1) % n)) {
+        (Some(a), Some(b)) => a.end().distance(b.start()) > EPS,
+        _ => false,
+    };
+    // The runs, each starting just after a gap.
+    let Some(first) = (0..n).find(|&i| gap(i)).map(|i| (i + 1) % n) else {
+        return vec![whole];
+    };
+    let mut runs: Vec<Vec<Seg2>> = Vec::new();
+    let mut run = Vec::new();
+    for k in 0..n {
+        let i = (first + k) % n;
+        let Some(seg) = kept.get(i) else {
+            return vec![whole];
+        };
+        run.push(*seg);
+        if gap(i) {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    if !run.is_empty() {
+        return vec![whole];
+    }
+    // Each run's two ends along the line: index 2r its start, 2r + 1 its end.
+    let along = Vec2::new(-unit.y, unit.x);
+    let mut ends: Vec<(f64, usize)> = Vec::with_capacity(runs.len() * 2);
+    for (r, segs) in runs.iter().enumerate() {
+        let (Some(a), Some(b)) = (segs.first(), segs.last()) else {
+            return vec![whole];
+        };
+        ends.push(((a.start() - origin).dot(along), 2 * r));
+        ends.push(((b.end() - origin).dot(along), 2 * r + 1));
+    }
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut partner = vec![usize::MAX; ends.len()];
+    for pair in ends.chunks(2) {
+        let [(_, a), (_, b)] = pair else {
+            return vec![whole];
+        };
+        // A stretch joins one run's end to a run's start.
+        if a % 2 == b % 2 {
+            return vec![whole];
+        }
+        if let Some(pa) = partner.get_mut(*a) {
+            *pa = *b;
+        }
+        if let Some(pb) = partner.get_mut(*b) {
+            *pb = *a;
+        }
+    }
+    let mut used = vec![false; runs.len()];
+    let mut parts = Vec::new();
+    for start in 0..runs.len() {
+        if used.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut segs = Vec::new();
+        let mut r = start;
+        loop {
+            let Some(flag) = used.get_mut(r) else {
+                return vec![whole];
+            };
+            if *flag {
+                return vec![whole];
+            }
+            *flag = true;
+            let Some(run) = runs.get(r) else {
+                return vec![whole];
+            };
+            segs.extend_from_slice(run);
+            let Some(&next) = partner.get(2 * r + 1) else {
+                return vec![whole];
+            };
+            if next % 2 != 0 || next == usize::MAX {
+                return vec![whole];
+            }
+            let next_run = next / 2;
+            let (Some(a), Some(b)) = (run.last(), runs.get(next_run).and_then(|s| s.first()))
+            else {
+                return vec![whole];
+            };
+            if a.end().distance(b.start()) > EPS {
+                segs.push(Seg2::Line {
+                    a: a.end(),
+                    b: b.start(),
+                });
+            }
+            r = next_run;
+            if r == start {
+                break;
+            }
+        }
+        let part = Loop2 { segs };
+        let area = part.signed_area();
+        let perimeter: f64 = part.segs.iter().map(seg_length).sum();
+        if area.is_finite() && area.abs() > EPS * perimeter {
+            parts.push(part);
+        }
+    }
+    parts
+}
+
 /// `boundary` (lines and arcs, counter-clockwise) with its corners cut back, and whether a cut was
 /// limited.
 ///

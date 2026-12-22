@@ -572,7 +572,9 @@ fn import_options_build_copper_silk_and_a_colour_and_keep_the_plan_flat() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_line (start 1 1) (end 10 1) (layer "F.SilkS") (width 0.2))
+      (gr_line (start 1 1) (end 10 1) (layer "B.SilkS") (width 0.2))
       (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1))
+      (segment (start 1 2) (end 10 2) (width 0.3) (layer "B.Cu") (net 1))
       (footprint "part" (at 5 5) (layer "F.Cu")
         (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Paste"))))"#;
     let options =
@@ -585,9 +587,146 @@ fn import_options_build_copper_silk_and_a_colour_and_keep_the_plan_flat() {
     assert!(imported.board_step.is_some(), "the board is not a solid");
     assert!(names.contains(&"Copper F.Cu"), "{names:?}");
     assert!(names.contains(&"Silkscreen F.SilkS"), "{names:?}");
+    // The ink lies on the modelled foil, not buried in it, on either side.
+    let range = |name: &str| meshes.iter().find(|m| m.name == name).map(z_range).unwrap_or_else(|| panic!("no {name}: {names:?}"));
+    assert!(range("Silkscreen F.SilkS").0 >= range("Copper F.Cu").1, "front silk under the copper");
+    assert!(range("Silkscreen B.SilkS").1 <= range("Copper B.Cu").0, "back silk under the copper");
     assert!(imported.plan.places.is_empty());
     assert!(imported.plan.slots.is_empty());
     assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+}
+
+#[test]
+fn a_bending_line_folds_the_board_its_copper_and_stiffener() {
+    let source = r#"(kicad_pcb (general (thickness 0.2))
+      (gr_rect (start 0 0) (end 40 10) (layer "Edge.Cuts"))
+      (segment (start 1 5) (end 39 5) (width 0.5) (layer "F.Cu") (net 1)))"#;
+    let mut board = parse_kicad_board(source.as_bytes(), "board.kicad_pcb").unwrap();
+    // A quarter turn up near the right end (the left end, farthest from it, stays), and a
+    // stiffener under the left end.
+    board.bends.push(KicadBend { a: [28.0, 0.0], b: [28.0, -10.0], angle: 90.0, radius: 1.0 });
+    // It reaches past the board's edge and has a notch cut: only the board under it is kept.
+    board.stiffeners.push(KicadStiffener {
+        name: "Stiffener".into(),
+        carries: false,
+        outline: vec![[-5.0, 0.0], [8.0, 0.0], [8.0, -10.0], [-5.0, -10.0]],
+        cut: vec![vec![[4.0, -4.0], [9.0, -4.0], [9.0, -6.0], [4.0, -6.0]]],
+        thickness: 0.3,
+        below: true,
+        masked: false,
+    });
+    let options = KicadOptions { copper: KicadCopper::Mesh, silkscreen: false, components: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = build_board(board, "board.kicad_pcb", &options, &mut load).unwrap();
+    assert!(imported.board_step.is_none(), "a folded board is a mesh");
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    let find = |name: &str| meshes.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no {name}"));
+    // The right end stands about 11 mm up; the stiffener stays below the flat left end.
+    let (_, top) = z_range(find("Copper F.Cu"));
+    assert!(top > 8.0, "the copper is not folded up: {top}");
+    let stiffener = find("Stiffener");
+    let (z0, z1) = z_range(stiffener);
+    assert!(z1 <= 0.0 && z0 < -0.3, "{z0} {z1}");
+    let x_min = stiffener.positions.iter().step_by(3).copied().fold(f64::INFINITY, f64::min);
+    assert!(x_min > -1e-6, "the stiffener reaches past the board: {x_min}");
+    // The notch is cut: its inner side is there.
+    assert!(stiffener.positions.chunks(3).any(|p| (p[0] - 4.0).abs() < 1e-6), "no notch");
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("mesh")), "{:?}", imported.feature.warnings);
+}
+
+#[test]
+fn a_rigid_section_carries_the_outer_copper_on_its_face() {
+    let source = r#"(kicad_pcb (general (thickness 0.2))
+      (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal))
+      (gr_rect (start 0 0) (end 40 10) (layer "Edge.Cuts"))
+      (segment (start 1 5) (end 39 5) (width 0.5) (layer "F.Cu") (net 1))
+      (segment (start 1 3) (end 39 3) (width 0.5) (layer "B.Cu") (net 1))
+      (segment (start 1 1) (end 39 1) (width 0.5) (layer "In1.Cu") (net 1))
+      (footprint "Hole" (layer "F.Cu") (at 10 8)
+        (pad "" np_thru_hole circle (at 0 0) (size 2 2) (drill 2) (layers "*.Cu" "*.Mask"))))"#;
+    let mut board = parse_kicad_board(source.as_bytes(), "board.kicad_pcb").unwrap();
+    // In1 is a thin foil 0.02 mm under the flex's top, under its coverlay.
+    board.inner_layers = vec![(1, (0.02 + 0.00875) / 0.2)];
+    board.inner_foils = vec![(1, 0.0175)];
+    // Its solder mask is a layer of its own, on both faces.
+    board.mask = Some(KicadMask { faces: [true, true], openings: Default::default() });
+    // The left half is rigid: 0.8 mm more on top, 0.5 mm more below.
+    let left = vec![[0.0, 0.0], [20.0, 0.0], [20.0, -10.0], [0.0, -10.0]];
+    for (thickness, below) in [(0.8, false), (0.5, true)] {
+        board.stiffeners.push(KicadStiffener {
+            name: "Rigid section".into(),
+            carries: true,
+            outline: left.clone(),
+            cut: Vec::new(),
+            thickness,
+            below,
+            masked: true,
+        });
+    }
+    let options = KicadOptions { copper: KicadCopper::Mesh, silkscreen: false, components: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = build_board(board, "board.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    let names: Vec<&str> = meshes.iter().map(|m| m.name.as_str()).collect();
+    let find = |name: &str| meshes.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no {name}: {names:?}"));
+    // Over the rigid half the copper is on the rigid section's faces; over the flex, on the board's.
+    let z_at =
+        |mesh: &solidcraft_doc::MeshData, x: f64| -> Vec<f64> { mesh.positions.chunks(3).filter(|p| (p[0] - x).abs() < 1.5).map(|p| p[2]).collect() };
+    let front = find("Copper F.Cu");
+    assert!(z_at(front, 1.0).iter().all(|z| *z > 0.95), "{:?}", z_at(front, 1.0));
+    assert!(z_at(front, 39.0).iter().all(|z| *z < 0.3), "{:?}", z_at(front, 39.0));
+    let back = find("Copper B.Cu");
+    assert!(z_at(back, 1.0).iter().all(|z| *z < -0.45), "{:?}", z_at(back, 1.0));
+    // The outer copper sits on the rigid section's faces, not in them.
+    let (_, top_face) = z_range(find("Rigid section"));
+    let (bottom_face, _) = z_range(find("Rigid section (2)"));
+    let front_low = z_at(front, 1.0).into_iter().fold(f64::INFINITY, f64::min);
+    let back_high = z_at(back, 1.0).into_iter().fold(f64::NEG_INFINITY, f64::max);
+    assert!(front_low >= top_face - 1e-9, "front copper at {front_low}, rigid top at {top_face}");
+    assert!(back_high <= bottom_face + 1e-9, "back copper at {back_high}, rigid bottom at {bottom_face}");
+    // Each rigid section lies on the flex, with no gap, and its outer copper ends where the
+    // section's own thickness does.
+    let (top_section_low, _) = z_range(find("Rigid section"));
+    let (_, bottom_section_high) = z_range(find("Rigid section (2)"));
+    assert!((top_section_low - 0.2).abs() < 1e-9, "a gap over the flex: {top_section_low}");
+    assert!(bottom_section_high.abs() < 1e-9, "a gap under the flex: {bottom_section_high}");
+    let (_, front_high) = z_range(front);
+    let (back_low, _) = z_range(back);
+    assert!((front_high - 1.0).abs() < 1e-9 && (back_low + 0.5).abs() < 1e-9, "{front_high} {back_low}");
+    // The solder mask is a sheet of its own just over the copper, in the board's colour: on each
+    // rigid section's face out to the board's edge, and on the flex's faces beside them. The
+    // copper under it keeps the foil's colour.
+    let mask = find("Solder mask F.Mask");
+    let (mask_low, mask_high) = z_range(mask);
+    assert!((mask_low - 1.0).abs() < 1e-9 && (mask_high - 1.015).abs() < 1e-9, "{mask_low} {mask_high}");
+    let x_min = mask.positions.chunks(3).map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    assert!(x_min.abs() < 1e-9, "the mask stops short of the edge: {x_min}");
+    assert_eq!(mask.color, Some(DEFAULT_BOARD_COLOR), "the mask is the board's colour");
+    assert_ne!(front.color, Some(DEFAULT_BOARD_COLOR), "the copper is not the mask's colour");
+    let (back_mask_low, back_mask_high) = z_range(find("Solder mask B.Mask"));
+    assert!((back_mask_low + 0.515).abs() < 1e-9 && (back_mask_high + 0.5).abs() < 1e-9, "{back_mask_low}");
+    // The flex's own faces: only beside the rigid half.
+    let flex_mask = find("Solder mask F.Mask (2)");
+    let (flex_low, flex_high) = z_range(flex_mask);
+    assert!((flex_low - 0.235).abs() < 1e-9 && (flex_high - 0.25).abs() < 1e-9, "{flex_low} {flex_high}");
+    let flex_x = flex_mask.positions.chunks(3).map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    assert!((flex_x - 20.0).abs() < 1e-9, "the flex's mask reaches over the rigid half: {flex_x}");
+    assert!(z_range(find("Solder mask B.Mask (2)")).1 <= -0.035 + 1e-9);
+    // The hole goes through the mask too.
+    let r: Vec<f64> = mask.positions.chunks(3).map(|p| (p[0] - 10.0).det_hypot(p[1] + 8.0)).collect();
+    assert!(r.iter().all(|r| *r > 0.99) && r.iter().any(|r| *r < 1.01), "the mask covers the hole");
+    // The thin foil keeps its own thickness, so it stays under the flex's face.
+    let (inner_low, inner_high) = z_range(find("Copper In1.Cu"));
+    assert!((inner_high - 0.18).abs() < 1e-9 && (inner_low - 0.1625).abs() < 1e-9, "{inner_low} {inner_high}");
+    // The hole through the board goes through the rigid section too: its wall is there, and
+    // nothing of it is inside.
+    for name in ["Rigid section", "Rigid section (2)"] {
+        let mesh = find(name);
+        let r: Vec<f64> = mesh.positions.chunks(3).map(|p| (p[0] - 10.0).det_hypot(p[1] + 8.0)).collect();
+        assert!(r.iter().all(|r| *r > 0.99), "{name} covers the hole");
+        assert!(r.iter().any(|r| *r < 1.01), "{name} has no hole wall");
+    }
+    assert!(z_at(back, 39.0).iter().all(|z| *z > -0.1), "{:?}", z_at(back, 39.0));
 }
 
 #[test]
@@ -1707,7 +1846,7 @@ fn a_prism_stays_one_surface_where_its_hole_crosses_the_outline() {
         ("a hole reaching past it", Vec2::new(-1.0, 5.0)),
     ] {
         let region = Region2 { outer: Loop2::polygon(&square), holes: vec![Loop2::circle_from(center, 1.0, 0.0).reversed()] };
-        let meshes = extrude_regions(&[region], 0.0, 0.035).unwrap();
+        let meshes = extrude_regions(&[region], 0.0, 0.035, Curves::default()).unwrap();
         assert_eq!(meshes.len(), 1, "{what} came apart into {} pieces", meshes.len());
         let mesh = meshes.into_iter().next().expect("one prism");
         let body = solidcraft_kernel::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
@@ -1724,7 +1863,7 @@ fn a_fill_outline_that_touches_itself_keeps_its_area() {
     let (a, b) = (square(0.0, 0.0), square(10.0, 10.0));
     let points = [a[0], a[1], a[2], b[1], b[2], b[3], b[0], a[3]];
     let region = Region2 { outer: Loop2::polygon(&points), holes: Vec::new() };
-    let loops = region_loops(&region).unwrap();
+    let loops = region_loops(&region, PLATE_CHORD).unwrap();
     let (points, triangles) = solidcraft_kernel::tessellate::triangulate_planar(&loops).unwrap();
     let area: f64 = triangles
         .iter()
@@ -1793,7 +1932,7 @@ fn a_trace_ending_on_a_pad_edge_ends_square_clear_of_its_drill() {
 
 #[test]
 fn via_regions_keep_analytic_circles() {
-    let region = via_region([10.0, -5.0], 0.6, 0.3).unwrap();
+    let region = via_region([10.0, -5.0], 0.6, 0.3, Curves::default()).unwrap();
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
@@ -1891,6 +2030,676 @@ fn traces_stop_at_drilled_holes() {
     // The trace stops at the pad, and the two touch only where the cut meets the pad's round edge,
     // so they are separate surfaces; together they are the trace on either side of it plus the pad.
     assert!(area > 10.5 && area < 11.5, "trace and pad copper area: {area}");
+}
+
+/// A part with no model whose outlines are several bodies (a chip capacitor's ends and middle)
+/// comes in as one component of its own, named after its footprint, with a body per outline in
+/// its own colour and one occurrence named after the part; on the back it hangs below the board.
+#[test]
+fn a_parts_outline_bodies_are_one_component() {
+    let mut board = parse_kicad_board(BOARD.as_bytes(), "test.kicad_pcb").unwrap();
+    let body = |x0: f64, x1: f64, color: [f32; 3]| KicadBody {
+        reference: "C1".into(),
+        part: "C0402".into(),
+        outline: vec![[x0, 0.0], [x1, 0.0], [x1, 0.5], [x0, 0.5]],
+        standoff: 0.0,
+        height: 0.35,
+        back: true,
+        color: Some(color),
+        turn: 0.0,
+    };
+    board.bodies = vec![body(0.0, 0.2, [0.5, 0.5, 0.5]), body(0.2, 0.8, [0.9, 0.8, 0.6]), body(0.8, 1.0, [0.5, 0.5, 0.5])];
+    let (mut meshes, mut plan, mut warnings) = (Vec::new(), crate::MeshPlan::default(), Vec::new());
+    build_part_bodies(&board, 1.6, &mut meshes, &mut plan, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(meshes.len(), 3);
+    assert_eq!(plan.slots, ["C0402"]);
+    assert_eq!(plan.bodies, [Some(0); 3]);
+    assert_eq!(plan.places.len(), 1);
+    assert_eq!(plan.places[0].name.as_deref(), Some("C1"));
+    let colors: Vec<_> = meshes.iter().map(|m| m.color).collect();
+    assert_eq!(colors, [Some([0.5, 0.5, 0.5]), Some([0.9, 0.8, 0.6]), Some([0.5, 0.5, 0.5])]);
+    let world: Vec<Vec3> = meshes
+        .iter()
+        .flat_map(|m| m.positions.as_chunks::<3>().0.to_vec())
+        .map(|p| solidcraft_doc::apply_point(&plan.places[0].transform, Vec3::new(p[0], p[1], p[2])))
+        .collect();
+    let (lo, hi) = world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+    assert!((lo + 0.35).abs() < 1e-9 && hi.abs() < 1e-9, "{lo} {hi}");
+    let (xl, xh) = world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+    assert!((xh - xl - 1.0).abs() < 1e-9, "{xl} {xh}");
+}
+
+/// Parts of one footprint whose outlines match once turned back by their rotation share one
+/// component, each its own occurrence turned into place; a part of another size gets its own.
+#[test]
+fn parts_with_the_same_outlines_share_a_component() {
+    let mut board = parse_kicad_board(BOARD.as_bytes(), "test.kicad_pcb").unwrap();
+    let body = |reference: &str, outline: Vec<[f64; 2]>, turn: f64| KicadBody {
+        reference: reference.into(),
+        part: "R0402".into(),
+        outline,
+        standoff: 0.0,
+        height: 0.35,
+        back: false,
+        color: Some([0.2, 0.2, 0.2]),
+        turn,
+    };
+    // R1 along x at (10, 10); R2 the same part turned a quarter (along y) at (20, 10); R3 longer.
+    // The board's frame has y down, so a quarter turn counter-clockwise in the world is the
+    // outline's y running the other way.
+    let r1 = vec![[9.5, 9.75], [10.5, 9.75], [10.5, 10.25], [9.5, 10.25]];
+    let r2 = vec![[19.75, 10.5], [19.75, 9.5], [20.25, 9.5], [20.25, 10.5]];
+    let r3 = vec![[29.0, 9.75], [31.0, 9.75], [31.0, 10.25], [29.0, 10.25]];
+    board.bodies = vec![body("R1", r1, 0.0), body("R2", r2, 90.0), body("R3", r3, 0.0)];
+    let (mut meshes, mut plan, mut warnings) = (Vec::new(), crate::MeshPlan::default(), Vec::new());
+    build_part_bodies(&board, 1.6, &mut meshes, &mut plan, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(plan.slots, ["R0402", "R0402"]);
+    assert_eq!(meshes.len(), 2);
+    let slots: Vec<usize> = plan.places.iter().map(|p| p.slot).collect();
+    assert_eq!(slots, [0, 0, 1]);
+    // R2's instance lies along the world's y, 1 mm long and 0.5 mm wide.
+    let world: Vec<Vec3> = meshes[0]
+        .positions
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| solidcraft_doc::apply_point(&plan.places[1].transform, Vec3::new(p[0], p[1], p[2])))
+        .collect();
+    let span = |f: fn(&Vec3) -> f64| world.iter().map(f).fold(f64::NEG_INFINITY, f64::max) - world.iter().map(f).fold(f64::INFINITY, f64::min);
+    assert!((span(|p| p.x) - 0.5).abs() < 1e-9 && (span(|p| p.y) - 1.0).abs() < 1e-9, "{} {}", span(|p| p.x), span(|p| p.y));
+}
+
+/// A layer with an outline that cannot be filled still unites the copper that touches: a pad and the
+/// trace into it, listed far apart, are one surface, and all of the layer is one mesh.
+#[test]
+fn a_bad_outline_leaves_pads_united_with_their_traces() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut plate = Plate::default();
+    plate.add_loop(&square(0.0, 0.0, 2.0, 2.0), 0.0, 0.1);
+    plate.add_loop(&square(10.0, 0.0, 11.0, 1.0), 0.0, 0.1);
+    plate.add_region(&Region2 { outer: Loop2::default(), holes: Vec::new() }, 0.0, 0.1);
+    plate.add_loop(&square(1.0, 0.5, 4.0, 1.5), 0.0, 0.1);
+    let groups = plate.pieces.first().map(|p| touching_groups(&p.regions)).unwrap();
+    assert_eq!(groups, [vec![0, 3], vec![1], vec![2]]);
+    let meshes = plate.into_meshes();
+    assert_eq!(meshes.len(), 1);
+    let (positions, triangles) = &meshes[0];
+    let top: f64 = triangles
+        .iter()
+        .map(|t| t.map(|i| positions[i as usize]))
+        .filter(|t| t.iter().all(|p| p.z > 0.05))
+        .map(|[a, b, c]| 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs())
+        .sum();
+    // The pad (4), the trace outside it (2) and the other pad (1), the overlap once.
+    assert!((top - 7.0).abs() < 1e-9, "{top}");
+}
+
+/// A board's parts sit in one component, whatever their designators: they stay where they were and
+/// keep their names, components and bodies.
+#[test]
+fn a_boards_parts_are_in_one_group() {
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 0.0, 1.6), Vec3::ZERO, Vec3::Z, 0.5);
+    let place = |slot: usize, name: &str, x: f64| crate::PlanPlace { slot, parent: None, transform: at(x), name: Some(name.into()) };
+    let plan = crate::MeshPlan {
+        slots: vec!["R0402".into(), "C0402".into(), "QFN".into()],
+        places: vec![place(0, "R1", 1.0), place(1, "C1", 2.0), place(2, "X1", 3.0), place(1, "C2_A", 4.0)],
+        bodies: vec![None, Some(0), Some(1), Some(1), Some(2)],
+    };
+    let grouped = grouped_parts(plan.clone());
+    let group = &grouped.places[0];
+    assert_eq!((grouped.slots[group.slot].as_str(), group.parent, group.transform), ("Components", None, solidcraft_doc::IDENTITY));
+    assert_eq!(grouped.places.len(), plan.places.len() + 1);
+    for (now, part) in grouped.places[1..].iter().zip(&plan.places) {
+        assert_eq!((now.parent, &now.name, now.transform), (Some(group.slot), &part.name, part.transform));
+        assert_eq!(grouped.slots[now.slot], plan.slots[part.slot]);
+    }
+    let owners = |plan: &crate::MeshPlan| plan.bodies.iter().map(|b| b.map(|s| plan.slots[s].clone())).collect::<Vec<_>>();
+    assert_eq!(owners(&grouped), owners(&plan));
+    // A board without parts has no empty group.
+    assert_eq!(grouped_parts(crate::MeshPlan::default()), crate::MeshPlan::default());
+}
+
+#[test]
+fn layer_bodies_take_the_sources_layer_names() {
+    let mesh = |name: &str| mesh_data(name.to_string(), Vec::new(), Vec::new(), None);
+    let mut meshes: Vec<_> = [
+        "Copper F.Cu",
+        "Copper F.Cu pads (2)",
+        "Copper In1.Cu",
+        "Copper In10.Cu",
+        "Silkscreen B.SilkS",
+        "Solder mask F.Mask",
+        "Solder mask F.Mask",
+        "Copper vias",
+        "Rigid section",
+    ]
+    .into_iter()
+    .map(mesh)
+    .collect();
+    let names = [("F.Cu", "Signal A"), ("In1.Cu", "Signal B"), ("B.SilkS", "Bottom Overlay"), ("F.Mask", "Top Solder")]
+        .map(|(a, b)| (a.to_string(), b.to_string()));
+    name_by_source_layers(&mut meshes, &names);
+    let got: Vec<&str> = meshes.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(
+        got,
+        ["Signal A", "Signal A pads (2)", "Signal B", "Copper In10.Cu", "Bottom Overlay", "Top Solder", "Top Solder (2)", "Vias", "Rigid section"]
+    );
+}
+
+/// A trace cut where its centre line meets a pad runs on into the pad and ends round there, so its
+/// end does not stand off a slanted or rounded edge; it stops short of a drill.
+#[test]
+fn a_trace_cut_at_a_pad_runs_on_into_it() {
+    let pad = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    // Coming in at 45 degrees to the pad's corner.
+    let mut run = vec![[-1.0, -1.0], [0.0, 0.0]];
+    assert!(reach_into_pad(&mut run, 0.2, std::slice::from_ref(&pad), &[]), "it ends round in the pad");
+    let end = run[1];
+    assert!((end[0] - end[1]).abs() < 1e-12 && end[0] > 0.1, "{end:?}");
+    // A drill in the way keeps it short.
+    let drill: Vec<[f64; 2]> = (0..16)
+        .map(|i| f64::from(i) * std::f64::consts::TAU / 16.0)
+        .map(|a| {
+            let (s, c) = a.det_sin_cos();
+            [0.2 + 0.15 * c, 0.2 + 0.15 * s]
+        })
+        .collect();
+    let mut short = vec![[-1.0, -1.0], [0.0, 0.0]];
+    let _ = reach_into_pad(&mut short, 0.2, std::slice::from_ref(&pad), &[drill]);
+    assert!(short[1][0] < 0.2, "{:?}", short[1]);
+    // An end on no pad stays put.
+    let mut free = vec![[-3.0, -3.0], [-2.0, -2.0]];
+    assert!(!reach_into_pad(&mut free, 0.2, std::slice::from_ref(&pad), &[]));
+    assert_eq!(free[1], [-2.0, -2.0]);
+}
+
+/// Copper inside the solder mask's opening round a pad (a trace's neck into it) is bare, as the
+/// pad is: it joins the pad's plate, over the covered trace.
+#[test]
+fn copper_in_a_mask_opening_is_bare() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 2 5) (end 12 5) (width 0.4) (layer "F.Cu") (net 1))
+      (footprint "test:SMD" (layer "F.Cu") (at 12 5)
+        (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask"))))"#;
+    let mut board = parse_kicad_board(source.as_bytes(), "bare.kicad_pcb").unwrap();
+    board.mask = Some(KicadMask { faces: [true, true], openings: Default::default() });
+    for pad in board.footprints.iter_mut().flat_map(|f| f.pads.iter_mut()) {
+        pad.mask_margin = 0.5;
+    }
+    let mut warnings = Vec::new();
+    let plates = copper_meshes(&board, 1.6, KicadCopper::Mesh, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let extent = |name: &str| {
+        let (plate, _, _) = plates.iter().find(|(_, n, _)| n == name).unwrap_or_else(|| panic!("no {name}"));
+        let xs: Vec<f64> = plate.pieces.iter().flat_map(|p| p.regions.iter()).flat_map(|r| r.outer.polyline(1e-3)).map(|p| p.x).collect();
+        (xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max))
+    };
+    let (bare, _) = extent("Copper F.Cu pads");
+    assert!((bare - 10.5).abs() < 1e-6, "the neck is bare: {bare}");
+}
+
+/// Copper the region boolean cannot read is clipped by a convex opening edge by edge, whichever
+/// way round the opening runs; a concave opening is left alone.
+#[test]
+fn copper_is_clipped_by_a_convex_opening() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| clean_loop(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let subject = square(0.0, 0.0, 4.0, 1.0);
+    for opening in [square(3.0, -1.0, 5.0, 2.0), clean_loop(&[[3.0, -1.0], [3.0, 2.0], [5.0, 2.0], [5.0, -1.0]]).unwrap()] {
+        let kept = clip_by_convex(&subject, &opening).expect("a share");
+        assert_eq!(kept.len(), 1);
+        assert!((kept[0].signed_area().abs() - 1.0).abs() < 1e-9, "{}", kept[0].signed_area());
+    }
+    let notch = clean_loop(&[[3.0, -1.0], [5.0, -1.0], [5.0, 2.0], [4.0, 0.5], [3.0, 2.0]]).unwrap();
+    assert!(clip_by_convex(&subject, &notch).is_none());
+    assert!(clip_by_convex(&subject, &square(6.0, 0.0, 7.0, 1.0)).unwrap().is_empty(), "nothing in it");
+    // Copper that meets the opening twice (a U's two arms, as a pour's spokes into a pad) is two
+    // pieces, each its own loop.
+    let u = clean_loop(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [8.0, 10.0], [8.0, 2.0], [2.0, 2.0], [2.0, 10.0], [0.0, 10.0]]).unwrap();
+    let parts = clip_by_convex(&u, &square(-1.0, 5.0, 11.0, 12.0)).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|p| (p.signed_area().abs() - 10.0).abs() < 1e-9));
+}
+
+/// A pad whose mask margin takes in all of it (Altium's covered pads: -2.54 m) has no opening, a
+/// custom shape's outline included, and is covered copper; a small negative margin still opens.
+#[test]
+fn a_pad_covered_by_its_mask_margin_has_no_opening() {
+    let source = "(kicad_pcb (footprint \"R\" (at 10 5) (pad \"1\" smd rect (at 0 0) (size 1 0.5) (layers \"F.Cu\" \"F.Mask\"))))";
+    let mut board = parse_kicad_board(source.as_bytes(), "mask.kicad_pcb").unwrap();
+    let pad = board.footprints[0].pads[0].clone();
+    let mut openings = |pad: KicadPad| {
+        board.footprints[0].pads = vec![pad];
+        exposed_pad_outlines(&board, true).len()
+    };
+    let custom = vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]];
+    for (margin, custom, expected) in
+        [(-2539.97, Vec::new(), 0), (-2539.97, custom.clone(), 0), (-0.25, Vec::new(), 0), (-0.05, Vec::new(), 1), (-0.05, custom, 1)]
+    {
+        let shape = if custom.is_empty() { "rect" } else { "custom" };
+        let pad = KicadPad { mask_margin: margin, custom, shape: shape.into(), ..pad.clone() };
+        assert_eq!(mask_open(&pad, "F.Mask"), expected == 1, "{margin} {shape}");
+        assert_eq!(openings(pad), expected, "{margin} {shape}");
+    }
+}
+
+/// Openings drawn over each other copy the copper inside them once: a trace wholly in two of them,
+/// and a pour under a pad's opening that lies in a larger one.
+#[test]
+fn overlapping_openings_bare_their_copper_once() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut plate = Plate::default();
+    plate.add_loop(&square(1.0, 1.0, 2.0, 1.2), 0.0, 0.1);
+    plate.add_loop(&square(3.0, -5.0, 6.0, 15.0), 0.0, 0.1);
+    let openings = [square(0.0, 0.0, 10.0, 10.0), square(0.5, 0.5, 11.0, 2.5), square(4.0, 5.0, 5.0, 6.0)];
+    let mut bare = Plate::default();
+    assert_eq!(plate.bare_in(&openings, &mut bare, [0.0, 0.0]), 0);
+    let mut areas: Vec<f64> = bare.pieces.iter().flat_map(|p| &p.regions).map(|r| r.outer.signed_area().abs()).collect();
+    areas.sort_by(f64::total_cmp);
+    // The trace once; the pour in each of the two openings that only overlap.
+    assert_eq!(areas.len(), 3, "{areas:?}");
+    for (area, expected) in areas.iter().zip([0.2, 6.0, 30.0]) {
+        assert!((area - expected).abs() < 1e-3, "{areas:?}");
+    }
+}
+
+/// A pour's spokes into an open pad leave no edges under it: the pour ends at the opening, and one
+/// that fills an opening stays whole.
+#[test]
+fn a_pours_spokes_end_at_the_opening() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let pour = |holes: &[Vec<[f64; 2]>]| Region2 {
+        outer: clean_loop(&square(0.0, 0.0, 10.0, 10.0)).unwrap(),
+        holes: holes.iter().map(|h| clean_loop(h).unwrap()).collect(),
+    };
+    // Four clearances round a pad at the middle, leaving a cross of spokes 0.2 wide.
+    let quarters = [square(3.0, 3.0, 4.9, 4.9), square(5.1, 3.0, 7.0, 4.9), square(3.0, 5.1, 4.9, 7.0), square(5.1, 5.1, 7.0, 7.0)];
+    let covered_area = |holes: &[Vec<[f64; 2]>]| {
+        let (mut plate, mut bare) = (Plate::default(), Plate::default());
+        plate.add_region(&pour(holes), 0.0, 0.1);
+        assert_eq!(plate.bare_in(&[square(4.0, 4.0, 6.0, 6.0)], &mut bare, [0.0, 0.005]), 0);
+        let area = |plate: Plate| -> f64 {
+            let top = |t: &[Vec3; 3]| t.iter().all(|p| p.z > 0.05);
+            let twice = |[a, b, c]: [Vec3; 3]| ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs();
+            let meshes = plate.into_meshes();
+            meshes.iter().flat_map(|(p, t)| t.iter().map(|t| t.map(|i| p[i as usize]))).filter(top).map(|t| 0.5 * twice(t)).sum()
+        };
+        (area(plate), area(bare))
+    };
+    // The cross in the opening is 2 x 2 less four corners of 0.9 x 0.9.
+    let cross = 4.0 - 4.0 * 0.81;
+    let (covered, bare) = covered_area(&quarters);
+    assert!((bare - cross).abs() < 1e-2, "{bare}");
+    assert!((covered - (100.0 - 4.0 * 1.9 * 1.9 - cross)).abs() < 1e-2, "{covered}");
+    let (covered, bare) = covered_area(&[]);
+    assert!((covered - 100.0).abs() < 1e-6 && (bare - 4.0).abs() < 1e-2, "{covered} {bare}");
+}
+
+/// A small piece of copper with a hole of its own that reaches into an opening larger than itself
+/// ends there too: the opening is never taken for the copper.
+#[test]
+fn an_opening_larger_than_the_copper_is_not_copper() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut plate = Plate::default();
+    let holes = vec![clean_loop(&square(4.6, 0.4, 4.8, 0.6)).unwrap()];
+    plate.add_region(&Region2 { outer: clean_loop(&square(3.5, 0.0, 5.0, 1.0)).unwrap(), holes }, 0.0, 0.1);
+    let mut bare = Plate::default();
+    assert_eq!(plate.bare_in(&[square(0.0, -2.0, 4.0, 2.0)], &mut bare, [0.0, 0.005]), 0);
+    // Beyond the opening is 1 x 1 less the hole's 0.2 x 0.2.
+    let meshes = plate.into_meshes();
+    let top = |t: &[Vec3; 3]| t.iter().all(|p| p.z > 0.05);
+    let corners: Vec<[Vec3; 3]> = meshes.iter().flat_map(|(p, t)| t.iter().map(|t| t.map(|i| p[i as usize]))).filter(top).collect();
+    let area: f64 = corners.iter().map(|[a, b, c]| 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs()).sum();
+    assert!((area - 0.96).abs() < 1e-2, "{area}");
+    assert!(corners.iter().flatten().all(|p| p.x > 4.0 - 1e-3));
+}
+
+/// When a layer cannot be filled with all of its pours' openings, only those that defeat it are
+/// left out; one that cannot be filled at all is not.
+#[test]
+fn only_the_openings_that_defeat_a_layer_are_left_out() {
+    let square = |x: f64| clean_loop(&[[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 1.0]]).unwrap();
+    let pour = Region2 { outer: square(0.0), holes: Vec::new() };
+    let ends: Vec<(usize, Loop2)> = (0..100).map(|k| (0, square(f64::from(k)))).collect();
+    let tries = std::cell::Cell::new(0);
+    let filling = |bad: &'static [f64]| {
+        let tries = &tries;
+        move |regions: &[Region2]| {
+            tries.set(tries.get() + 1);
+            let at: Vec<f64> = regions[0].holes.iter().map(|h| h.polyline(1e-3)[0].x).collect();
+            (!bad.iter().any(|b| at.contains(b))).then_some(at)
+        }
+    };
+    let none = |_: &[Region2]| None;
+    let all = with_ends(std::slice::from_ref(&pour), &ends, &filling(&[]), &none).unwrap();
+    assert_eq!((all.len(), tries.get()), (100, 1));
+    let bad: &[f64] = &[17.0, 60.0];
+    let kept = with_ends(std::slice::from_ref(&pour), &ends, &filling(bad), &filling(bad)).unwrap();
+    assert_eq!(kept.len(), 98);
+    assert!(bad.iter().all(|b| !kept.contains(b)));
+    assert!(tries.get() < 40, "{}", tries.get());
+    assert!(with_ends(&[pour], &ends, &none, &none).is_none());
+}
+
+/// On a coarse board a via's plating runs through the copper of both faces, as thick all round, so
+/// its ends are not level with the board's faces; a KiCad board's stays between them.
+#[test]
+fn a_coarse_vias_plating_reaches_the_outside_of_the_copper() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (via (at 5 5) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") (net 1)))"#;
+    let mut board = parse_kicad_board(source.as_bytes(), "vias.kicad_pcb").unwrap();
+    let barrel = |board: &KicadBoard| {
+        let copper = copper_meshes(board, 1.6, KicadCopper::Mesh, &mut Vec::new());
+        let (plate, ..) = copper.into_iter().find(|(_, name, _)| name == "Copper vias").unwrap();
+        plate.pieces.into_iter().next().unwrap()
+    };
+    let fine = barrel(&board);
+    assert_eq!((fine.z0, fine.z1), (0.0, 1.6));
+    board.curves = Curves { error: Some(0.005) };
+    let coarse = barrel(&board);
+    assert_eq!((coarse.z0, coarse.z1), (-COPPER_THICKNESS, 1.6 + COPPER_THICKNESS));
+    let ring = &coarse.regions[0];
+    let far = |l: &Loop2, r: f64| l.segs.iter().all(|s| (s.start().dist(Vec2::new(5.0, -5.0)) - r).abs() < 1e-9);
+    assert!(far(&ring.outer, 0.1) && far(&ring.holes[0], 0.075));
+    assert_eq!(ring.outer.segs.len(), ring.holes[0].segs.len());
+}
+
+/// A trace whose side passes over a drilled hole is cut clear of it; one that only ends on the
+/// hole's edge is left as it is.
+#[test]
+fn a_trace_over_a_drilled_hole_is_drilled() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut plate = Plate { curves: Curves { error: Some(0.005) }, ..Default::default() };
+    plate.add_loop(&square(0.0, -0.5, 4.0, 0.5), 0.0, 0.1);
+    plate.add_loop(&square(0.0, 0.0, 10.0, 0.6), 0.0, 0.1);
+    let before = plate.pieces[0].regions[0].clone();
+    plate.cut_drills(&drill_cuts(&[square(4.0, -1.0, 6.0, 1.0)], plate.curves));
+    let regions = &plate.pieces[0].regions;
+    assert_eq!(regions[0], before);
+    // The other is left in two parts, on either side of the hole.
+    assert_eq!(regions.len(), 3);
+    let area: f64 = regions.iter().skip(1).map(|r| r.outer.signed_area().abs()).sum();
+    assert!((area - 2.0 * (4.0 - DRILL_CLEAR) * 0.6).abs() < 5e-3, "{area}");
+    let middle = |r: &Region2| r.outer.contains(Vec2::new(5.0, 0.3));
+    assert!(!regions.iter().any(middle));
+}
+
+/// A pour whose edge passes over a drilled hole with its centre outside the pour is cut clear of it,
+/// at its outline and at a hole of its own; a drill it was built with is left alone.
+#[test]
+fn a_pours_edge_over_a_drilled_hole_is_drilled() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let of = |points: Vec<[f64; 2]>| clean_loop(&points).unwrap();
+    // A pour 10 x 10 with a clearance 2 x 2 in it.
+    let whole = Region2 { outer: of(square(0.0, 0.0, 10.0, 10.0)), holes: vec![of(square(4.0, 4.0, 6.0, 6.0)).reversed()] };
+    // Over its edge, its centre outside; over the clearance's edge, its centre inside that; and one
+    // it already has.
+    let curves = Curves { error: Some(0.005) };
+    let cuts = drill_cuts(&[square(9.5, 1.0, 11.5, 3.0), square(5.0, 4.5, 6.5, 5.5), square(1.0, 1.0, 2.0, 2.0)], curves);
+    let mut pour = whole.clone();
+    pour.holes.push(of(square(1.0, 1.0, 2.0, 2.0)).reversed());
+    let left = cut_by_drills(pour, std::slice::from_ref(&whole), &cuts);
+    let copper = |x: f64, y: f64| left.iter().any(|r| r.outer.contains(Vec2::new(x, y)) && !r.holes.iter().any(|h| h.contains(Vec2::new(x, y))));
+    assert!(!copper(9.7, 2.0) && !copper(6.3, 5.0) && !copper(1.5, 1.5));
+    assert!(copper(9.7, 3.5) && copper(6.3, 5.8) && copper(9.3, 2.0) && copper(2.2, 1.5) && copper(6.7, 5.0));
+}
+
+/// Where a board's traces run into its copper, one ending in a via covers the ring's edge at its
+/// full width, with no notch beside it, and leaves the hole open; elsewhere it stops at the ring.
+#[test]
+fn a_trace_into_a_via_leaves_no_notch() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (segment (start 5 5) (end 12 5) (width 0.3) (layer "F.Cu") (net 1))
+      (via (at 5 5) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") (net 1)))"#;
+    let mut board = parse_kicad_board(source.as_bytes(), "vias.kicad_pcb").unwrap();
+    let copper = |board: &KicadBoard, x: f64, y: f64| {
+        let plates = copper_meshes(board, 1.6, KicadCopper::Mesh, &mut Vec::new());
+        let at = Vec2::new(5.0 + x, -5.0 + y);
+        plates
+            .iter()
+            .filter(|(_, name, _)| name.starts_with("Copper F.Cu"))
+            .flat_map(|(plate, ..)| &plate.pieces)
+            .flat_map(|piece| &piece.regions)
+            .any(|r| r.outer.contains(at) && !r.holes.iter().any(|hole| hole.contains(at)))
+    };
+    // Beside the ring (0.2 from its centre), within the trace's half width of 0.15.
+    let notch = (0.155, 0.14);
+    assert!(!copper(&board, notch.0, notch.1));
+    (board.curves, board.traces_into_pads) = (Curves { error: Some(0.005) }, true);
+    assert!(copper(&board, notch.0, notch.1) && copper(&board, 3.0, 0.14));
+    for (x, y) in [(0.0, 0.0), (0.07, 0.0), (0.0, 0.07), (-0.07, 0.0)] {
+        assert!(!copper(&board, x, y), "{x} {y}");
+    }
+    // Both ends are round, and one that crosses itself is cut leg by leg.
+    assert!(copper(&board, 7.1, 0.0));
+    let cuts = drill_cuts(&[vec![[0.9, -0.1], [1.1, -0.1], [1.1, 0.1], [0.9, 0.1]]], board.curves);
+    let bow = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, -1.0]];
+    let trace = drilled_trace(&bow, 0.3, board.curves, &cuts).unwrap();
+    let on = |x: f64, y: f64| {
+        let at = Vec2::new(x, y);
+        trace.iter().any(|r| r.outer.contains(at) && !r.holes.iter().any(|hole| hole.contains(at)))
+    };
+    assert!(!on(1.0, 0.0) && on(0.5, 0.0) && on(2.0, 0.5) && on(1.0, -1.0));
+}
+
+/// A trace round a corner shorter than its width has an outline that touches itself, which the
+/// boolean can answer with next to nothing and call done: all of it but the hole is kept.
+#[test]
+fn a_trace_that_touches_itself_is_not_lost_to_a_drill() {
+    let curves = Curves { error: Some(0.005) };
+    let points = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.06], [1.05, 0.06], [1.1, 0.11], [1.1, 1.0]];
+    let hole = circle_points([1.0, 0.06], 0.08, curves);
+    let cuts = drill_cuts(&[hole], curves);
+    let raw = stroke_region(&points, 0.2, false, Some([true, true]), curves).unwrap();
+    // The boolean's own answer, as long as it is wrong, is refused.
+    let drill = Region2 { outer: cuts[0].cut.clone(), holes: Vec::new() };
+    if let Some(left) = cut_copper(std::slice::from_ref(&raw), std::slice::from_ref(&drill)) {
+        assert!(left.iter().map(Region2::area).sum::<f64>() > 0.2);
+    }
+    let trace = drilled_trace(&points, 0.2, curves, &cuts).unwrap();
+    let on = |x: f64, y: f64| {
+        let at = Vec2::new(x, y);
+        trace.iter().any(|r| r.outer.contains(at) && !r.holes.iter().any(|hole| hole.contains(at)))
+    };
+    assert!(on(-0.05, 0.0) && on(0.5, 0.0) && on(1.1, 0.5) && on(1.1, 1.05));
+    assert!(!on(1.0, 0.06) && !on(0.94, 0.06) && !on(1.06, 0.06));
+}
+
+/// A trace that doubles back within its own width is copper wherever it runs, and one that closes
+/// a loop too small to have an inside still has the hole it lies over.
+#[test]
+fn a_trace_over_itself_is_copper() {
+    let curves = Curves { error: Some(0.005) };
+    let on = |trace: &[Region2], x: f64, y: f64| {
+        let at = Vec2::new(x, y);
+        trace.iter().any(|r| r.outer.contains(at) && !r.holes.iter().any(|hole| hole.contains(at)))
+    };
+    let hairpin = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [2.04, 0.04], [1.04, 0.04], [1.0, 0.0]];
+    let trace = drilled_trace(&hairpin, 0.2, curves, &[]).unwrap();
+    for k in 0..=36 {
+        assert!(on(&trace, 0.05 * f64::from(k), 0.01), "{k}");
+    }
+    let hole = drill_cuts(&[circle_points([0.03, 0.0], 0.05, curves)], curves);
+    let loop_ = [[0.0, 0.0], [0.03, 0.0], [0.03, 0.03], [0.0, 0.0]];
+    let trace = drilled_trace(&loop_, 0.16, curves, &hole).unwrap();
+    assert!(!on(&trace, 0.03, 0.0) && !on(&trace, 0.0, 0.0) && on(&trace, -0.05, 0.0) && on(&trace, 0.03, 0.09));
+}
+
+/// Points no distance apart become one, so the needles between them are not drawn as lines, and the
+/// surface keeps its area and its outline.
+#[test]
+fn needles_between_near_points_are_merged() {
+    // A square cut in two along x = 1 by two lines a hundred-thousandth of a micrometre apart.
+    let e = 1e-8;
+    let points = [[0.0, 0.0], [1.0, 0.0], [1.0 + e, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0 + e, 1.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut faces: Vec<[u32; 3]> = vec![[0, 1, 6], [0, 6, 7], [1, 2, 5], [1, 5, 6], [2, 3, 4], [2, 4, 5]];
+    merge_near_points(&points, &mut faces, NEAR_POINTS);
+    assert_eq!(faces.len(), 4);
+    let area = |f: &[u32; 3]| {
+        let [a, b, c] = f.map(|i| points[i as usize]);
+        0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))
+    };
+    assert!(faces.iter().all(|f| area(f) > 0.1));
+    assert!((faces.iter().map(area).sum::<f64>() - 2.0).abs() < 1e-6);
+    // One surface: only the outline's six edges lie on one triangle.
+    let directed: HashSet<(u32, u32)> = faces.iter().flat_map(|f| [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]).collect();
+    assert_eq!(directed.len(), 12);
+    assert_eq!(directed.iter().filter(|(a, b)| !directed.contains(&(*b, *a))).count(), 6);
+    // A strip that narrow on its own is no copper.
+    let mut strip: Vec<[u32; 3]> = vec![[1, 2, 5], [1, 5, 6]];
+    merge_near_points(&points, &mut strip, NEAR_POINTS);
+    assert!(strip.is_empty());
+}
+
+/// Put on a grid, edges a nanometre apart coincide, a corner moves by less than the grid, and a
+/// sliver with no area left is dropped with its hole.
+#[test]
+fn a_layer_put_on_a_grid_keeps_its_shape() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| clean_loop(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let grid = RETRY_GRIDS[0];
+    let pour = Region2 { outer: square(0.0, 0.0, 10.1, 10.0), holes: vec![square(3.0, 3.0, 4.0 + 1e-6, 4.0), square(5.0, 5.0, 5.0 + 1e-6, 6.0)] };
+    let trace = Region2 { outer: square(4.0, 3.2, 9.0, 3.4), holes: Vec::new() };
+    let sliver = Region2 { outer: square(1.0, 1.0, 1.0 + 1e-6, 2.0), holes: Vec::new() };
+    let put = on_grid(&[pour, trace, sliver], PLATE_CHORD, grid);
+    assert_eq!(put.len(), 2);
+    assert_eq!(put[0].holes.len(), 1);
+    let right = |l: &Loop2| l.polyline(1e-3).iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(right(&put[0].holes[0]).to_bits(), 4.0f64.to_bits());
+    assert!((right(&put[0].outer) - 10.1).abs() <= grid);
+    assert!(RETRY_GRIDS.iter().all(|g| *g < 0.001));
+}
+
+/// Circles drawn within an error take as few chords as stay in it, never more than a board's usual
+/// ones; without one, a board's circles are as they were.
+#[test]
+fn circles_are_as_coarse_as_their_error_allows() {
+    let coarse = Curves { error: Some(0.005) };
+    for radius in [0.05, 0.1, 0.15, 0.3, 0.5, 1.5] {
+        let (fine, points) = (circle_points([1.0, 2.0], radius, Curves::default()), circle_points([1.0, 2.0], radius, coarse));
+        assert_eq!(fine.len(), ((std::f64::consts::TAU * radius / CURVE_TOLERANCE).ceil() as usize).max(8));
+        assert!(points.len() >= 8 && points.len() <= fine.len(), "{radius}: {} {}", points.len(), fine.len());
+        let bulge = radius * (1.0 - cad_geom::det::cos(std::f64::consts::PI / points.len() as f64));
+        assert!(bulge <= 0.005 + 1e-9, "{radius}: {bulge}");
+        // A trace into a via is trimmed to the ring's own points.
+        let ring = via_region([1.0, 2.0], radius, radius * 0.5, coarse).unwrap();
+        assert_eq!(ring.outer.polyline(1e-3).len(), points.len());
+    }
+    assert!(circle_points([0.0, 0.0], 0.3, coarse).len() <= 20);
+}
+
+/// A trace running into an open pad is bare in the opening and covered outside it, never both: a
+/// covered trace left under the pad would show its edges through it.
+#[test]
+fn a_bared_trace_leaves_the_covered_copper() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut plate = Plate::default();
+    plate.add_loop(&square(1.0, 0.9, 8.0, 1.1), 0.0, 0.1);
+    plate.add_loop(&square(0.5, 0.5, 0.7, 0.7), 0.0, 0.1);
+    let mut bare = Plate::default();
+    assert_eq!(plate.bare_in(&[square(0.0, 0.0, 2.0, 2.0)], &mut bare, [0.0, 0.005]), 0);
+    let area = |plate: &Plate| plate.pieces.iter().flat_map(|p| &p.regions).map(|r| r.outer.signed_area().abs()).sum::<f64>();
+    assert!((area(&bare) - 0.24).abs() < 1e-3, "{}", area(&bare));
+    assert!((area(&plate) - 1.2).abs() < 1e-3, "{}", area(&plate));
+    let left = plate.pieces.iter().flat_map(|p| &p.regions).flat_map(|r| r.outer.polyline(1e-3).to_vec()).map(|p| p.x).fold(f64::INFINITY, f64::min);
+    assert!((left - 2.0).abs() < 1e-3, "{left}");
+}
+
+/// A pad's pour clearance drawn as its mask opening (edges shared, either way round) covers the
+/// opening, so no bare copper is left there and no boolean is needed; one a hair short does not.
+#[test]
+fn a_hole_drawn_as_its_opening_covers_it() {
+    let opening: Vec<Vec2> = clean_loop(&[[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]]).unwrap().polyline(1e-3).to_vec();
+    let same = clean_loop(&[[0.0, 0.0], [0.0, 1.0], [2.0, 1.0], [2.0, 0.0]]).unwrap();
+    assert!(covered_by_convex(&opening, &same, 1e-6));
+    let short = clean_loop(&[[0.0, 0.0], [1.9, 0.0], [1.9, 1.0], [0.0, 1.0]]).unwrap();
+    assert!(!covered_by_convex(&opening, &short, 1e-6));
+    let notch = clean_loop(&[[-1.0, -1.0], [3.0, -1.0], [3.0, 2.0], [1.0, 0.5], [-1.0, 2.0]]).unwrap();
+    assert!(!covered_by_convex(&opening, &notch, 1e-6), "a concave hole is left to the boolean");
+}
+
+/// A mask's openings: one inside the area becomes a hole as it is, overlapping ones are merged
+/// into one, one over a drill swallows it, and one over the area's edge is cut from the outline.
+#[test]
+fn openings_are_cut_from_a_mask() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let drill = clean_loop(&square(8.0, 8.0, 9.0, 9.0)).unwrap();
+    let area = vec![Region2 { outer: clean_loop(&square(0.0, 0.0, 10.0, 10.0)).unwrap(), holes: vec![drill] }];
+    let openings = vec![
+        square(1.0, 1.0, 2.0, 2.0),
+        square(4.0, 1.0, 5.0, 2.0),
+        square(4.5, 1.5, 5.5, 2.5),
+        square(7.5, 7.5, 9.5, 9.5),
+        square(9.5, 4.0, 11.0, 5.0),
+        square(20.0, 20.0, 21.0, 21.0),
+    ];
+    let out = cut_regions(area, &openings).unwrap();
+    let area_of = |r: &Region2| r.outer.signed_area().abs() - r.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>();
+    let total: f64 = out.iter().map(area_of).sum();
+    // 100, less 1, less 1.75 (two merged), less 4 (the drill inside), less 0.5 at the edge.
+    assert!((total - (100.0 - 1.0 - 1.75 - 4.0 - 0.5)).abs() < 1e-6, "{total}");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].holes.len(), 3, "{:?}", out[0].holes.len());
+}
+
+/// Which way two outlines lie, as the bare copper in a mask's opening needs to know.
+#[test]
+fn outlines_meet_cross_hold_or_lie_apart() {
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| Vec2::new(p[0], p[1])).to_vec();
+    let big = square(0.0, 0.0, 10.0, 10.0);
+    assert_eq!(polylines_meet(&big, &square(1.0, 1.0, 2.0, 2.0)), Meeting::Holds);
+    assert_eq!(polylines_meet(&square(1.0, 1.0, 2.0, 2.0), &big), Meeting::Within);
+    assert_eq!(polylines_meet(&big, &square(9.0, 1.0, 12.0, 2.0)), Meeting::Cross);
+    assert_eq!(polylines_meet(&big, &square(20.0, 1.0, 22.0, 2.0)), Meeting::Apart);
+}
+
+#[test]
+fn the_mask_opens_past_a_pad_by_its_margin_and_over_untented_vias() {
+    let source = "(kicad_pcb (footprint \"R\" (at 10 5) (pad \"1\" smd rect (at 0 0) (size 1 2) (layers \"F.Cu\" \"F.Mask\")))
+         (via (at 20 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\")))";
+    let mut board = parse_kicad_board(source.as_bytes(), "mask.kicad_pcb").unwrap();
+    for pad in board.footprints.iter_mut().flat_map(|f| f.pads.iter_mut()) {
+        pad.mask_margin = 0.1;
+    }
+    for via in &mut board.vias {
+        via.tented = [false, true];
+        via.mask_margin = 0.05;
+    }
+    let front = exposed_pad_outlines(&board, true);
+    let span = |ring: &Vec<[f64; 2]>, axis: usize| {
+        let values = ring.iter().map(|p| p[axis]);
+        values.clone().fold(f64::NEG_INFINITY, f64::max) - values.fold(f64::INFINITY, f64::min)
+    };
+    assert_eq!(front.len(), 2, "{front:?}");
+    assert!((span(&front[0], 0) - 1.2).abs() < 1e-9 && (span(&front[0], 1) - 2.2).abs() < 1e-9, "{:?}", front[0]);
+    // The via's opening: its copper and its margin, at its place (Y up), on the front only.
+    assert!(front[1].iter().all(|p| ((p[0] - 20.0).det_hypot(p[1] + 5.0) - 0.35).abs() < 1e-9), "{:?}", front[1]);
+    assert!(exposed_pad_outlines(&board, false).is_empty());
+}
+
+/// A board whose source draws round pen lines (Altium) gets its silk lines' ends round: the tip
+/// reaches half the width past the end, on the line's centre.
+#[test]
+fn round_silk_lines_end_round() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (gr_line (start 1 1) (end 10 1) (layer "F.SilkS") (width 0.2)))"#;
+    let options = KicadOptions { copper: KicadCopper::None, components: false, silkscreen: true, ..Default::default() };
+    let tip = |round: bool| {
+        let mut board = parse_kicad_board(source.as_bytes(), "silk.kicad_pcb").unwrap();
+        board.round_silk = round;
+        let mut load = |_: &str| Err("not used".to_string());
+        let imported = build_board(board, "silk.kicad_pcb", &options, &mut load).unwrap();
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+        let silk = meshes.iter().find(|m| m.name == "Silkscreen F.SilkS").expect("front silk");
+        silk.positions.chunks(3).map(|p| [p[0], p[1]]).min_by(|a, b| a[0].total_cmp(&b[0])).expect("silk vertices")
+    };
+    let round = tip(true);
+    assert!((round[0] - 0.9).abs() < 1e-3 && (round[1] + 1.0).abs() < 0.02, "{round:?}");
+    assert!((tip(false)[0] - 1.0).abs() < 1e-9, "a KiCad line still ends square");
 }
 
 #[test]
@@ -2003,7 +2812,7 @@ fn a_pad_offset_moves_the_copper_off_its_hole() {
 
 #[test]
 fn a_stroke_is_one_outline_with_mitered_corners() {
-    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false, None).expect("a stroke outline");
+    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false, None, Curves::default()).expect("a stroke outline");
     assert!(region.holes.is_empty());
     let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
@@ -2015,7 +2824,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert_eq!(outline.len(), 6, "{outline:?}");
 
     // A trace that comes back to its start is a ring, mitred at the seam as well.
-    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true, None).expect("a ring outline");
+    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true, None, Curves::default()).expect("a ring outline");
     assert_eq!(ring.holes.len(), 1, "the inside of the ring is a hole");
     let outer: Vec<[f64; 2]> = ring.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let inner: Vec<[f64; 2]> = ring.holes[0].polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
@@ -2030,7 +2839,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
 #[test]
 fn a_track_is_round_at_its_ends_and_corners() {
     let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
-    let region = stroke_region(&path, 2.0, false, Some([true, true])).expect("a track outline");
+    let region = stroke_region(&path, 2.0, false, Some([true, true]), Curves::default()).expect("a track outline");
     assert!(region.holes.is_empty());
     let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
@@ -2053,9 +2862,9 @@ fn a_track_is_round_at_its_ends_and_corners() {
     let expected = 39.0 + 1.25 * std::f64::consts::PI;
     assert!((area - expected).abs() < 1e-3, "{area} against {expected}");
     // Turning the other way, and a single leg: the same round ends.
-    let left = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, -10.0]], 2.0, false, Some([true, true])).expect("a track outline");
+    let left = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, -10.0]], 2.0, false, Some([true, true]), Curves::default()).expect("a track outline");
     assert!((left.outer.signed_area().abs() - expected).abs() < 1e-3);
-    let leg = stroke_region(&[[0.0, 0.0], [30.0, 0.0]], 1.0, false, Some([true, true])).expect("a track outline");
+    let leg = stroke_region(&[[0.0, 0.0], [30.0, 0.0]], 1.0, false, Some([true, true]), Curves::default()).expect("a track outline");
     let area = leg.outer.signed_area().abs();
     assert!((area - (30.0 + 0.25 * std::f64::consts::PI)).abs() < 1e-3, "{area}");
 }

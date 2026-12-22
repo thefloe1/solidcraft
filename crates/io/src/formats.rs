@@ -225,6 +225,28 @@ const KICAD_IMPORT: &[OptionSpec] = &[
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
 ];
 
+/// An Altium PCB's import options: the KiCad board's, read by the same pipeline (`doc.open`),
+/// with the thickness the board's layer stack gives unless one is set here.
+const ALTIUM_IMPORT: &[OptionSpec] = &[
+    OptionSpec { param: "components", label: "Include components", kind: OptionKind::Bool { default: true } },
+    OptionSpec {
+        param: "copper",
+        label: "Copper (traces, vias, zones, pads)",
+        kind: OptionKind::Choice { choices: &[("none", "None"), ("overlay", "Overlay on the board"), ("mesh", "Modeled")], default: 1 },
+    },
+    OptionSpec { param: "silkscreen", label: "Include silkscreen", kind: OptionKind::Bool { default: true } },
+    OptionSpec {
+        param: "holes",
+        label: "Holes",
+        kind: OptionKind::Choice {
+            choices: &[("none", "None"), ("mounting", "Mounting holes"), ("pads", "Mounting and pad holes"), ("all", "All, with vias")],
+            default: 1,
+        },
+    },
+    OptionSpec { param: "color", label: "Board color", kind: OptionKind::Color { default: [13, 84, 46] } },
+    OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
+];
+
 /// Binary is the `stl` format value, ASCII is `stla` (see `file.export`).
 const STL_ENCODING: OptionSpec =
     OptionSpec { param: "format", label: "Encoding", kind: OptionKind::Choice { choices: &[("stl", "Binary"), ("stla", "ASCII")], default: 0 } };
@@ -333,6 +355,14 @@ pub static FORMATS: &[FormatSpec] = &[
         // Written by cadmpeg from the design (`file.export`); FreeCAD is not, as cadmpeg cannot
         // write a new FreeCAD file yet.
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+    },
+    FormatSpec {
+        id: "altium",
+        label: "Altium PCB",
+        extensions: &["pcbdoc"],
+        role: Role::Artifact,
+        import: Some(ImportSpec { target: ImportTarget::Kicad, options: ALTIUM_IMPORT, native_only: true }),
+        export: None,
     },
     FormatSpec {
         id: "kicad",
@@ -688,7 +718,8 @@ mod tests {
             assert!(with_target(ImportTarget::Brep).contains(&e), "registry misses B-rep .{e}");
         }
         for e in with_target(ImportTarget::Kicad) {
-            assert!(crate::is_kicad_path(&format!("board.{e}")), "is_kicad_path misses .{e}");
+            let board = format!("board.{e}");
+            assert!(crate::is_kicad_path(&board) || crate::is_altium_path(&board), "no board reader takes .{e}");
         }
         for e in with_target(ImportTarget::Mesh) {
             assert!(crate::is_mesh_path(&format!("part.{e}")), "is_mesh_path misses .{e}");

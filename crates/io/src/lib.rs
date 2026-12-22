@@ -9,6 +9,10 @@
 #![forbid(unsafe_code)]
 
 mod airfoil;
+mod altium_in;
+pub use altium_in::MAX_ALTIUM_BYTES;
+pub use altium_in::is_altium_path;
+pub use altium_in::read_altium;
 pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]

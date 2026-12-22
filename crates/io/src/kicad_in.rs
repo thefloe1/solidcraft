@@ -10,9 +10,11 @@
 //! rotation alone. 3D models are authored for the front and get a half turn about X on a back
 //! footprint, which also puts them below the board.
 
+use cad_geom::Aabb2;
 use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
+use cad_geom::loop_meet::{Meeting, clip_by_convex, covered_by_convex, polyline_crosses_itself, polylines_meet};
 use cad_geom::rigid::Rigid2;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,11 +48,11 @@ const MAX_EMBEDDED_FILE_BYTES: usize = 64 << 20;
 const MAX_EMBEDDED_TOTAL_BYTES: usize = 256 << 20;
 /// The prefix of a footprint model path that names a file stored inside the board.
 const EMBED_SCHEME: &str = "kicad-embed://";
-const MAX_OUTLINE_SEGMENTS: usize = 500_000;
+pub(crate) const MAX_OUTLINE_SEGMENTS: usize = 500_000;
 const MAX_OUTLINE_POINTS: usize = 500_000;
 // Bound the containment pass independently of tessellation density. Panels with mouse-bite holes put thousands of
 // small circles on Edge.Cuts, so the cap is generous; a bounding-box test keeps the pairwise pass cheap.
-const MAX_OUTLINE_LOOPS: usize = 20_000;
+pub(crate) const MAX_OUTLINE_LOOPS: usize = 20_000;
 const MAX_MODEL_VERTICES: usize = 5_000_000;
 const MAX_MODEL_TRIANGLES: usize = 5_000_000;
 const MAX_NUMBER: f64 = 1.0e9;
@@ -66,7 +68,7 @@ const MAX_PADS: usize = 500_000;
 const MAX_COPPER_ITEMS: usize = 50_000;
 const MAX_SILK_ITEMS: usize = 50_000;
 /// How finely arcs and circles are drawn (mm).
-const CURVE_TOLERANCE: f64 = 0.02;
+pub(crate) const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
@@ -248,8 +250,88 @@ pub struct KicadBoard {
     /// with how deep its copper sits as a fraction of the board's thickness: 0 is the front face,
     /// 1 the back face. From the board's stackup when it gives a simple one, else spaced evenly.
     pub inner_layers: Vec<(u32, f64)>,
+    /// The inner layers' foil thickness (mm) where the stackup gives it, by `n`; a layer not
+    /// listed is drawn [`COPPER_THICKNESS`] thick.
+    pub inner_foils: Vec<(u32, f64)>,
+    /// Silkscreen strokes end and turn round, as the source draws them (Altium); else square.
+    pub round_silk: bool,
+    /// A trace cut where it meets a pad runs on into the pad and ends round there, as the source
+    /// draws it (Altium); else it stops square on the pad's edge.
+    pub traces_into_pads: bool,
+    /// The parts in one component of their own, instead of one long list under the board.
+    pub group_parts: bool,
+    /// How finely the board's circles and round ends are drawn.
+    pub curves: Curves,
+    /// The solder mask as a layer of its own over the modelled copper (which then keeps its own
+    /// colour), where the source says which faces have it; `None`: no mask layer, covered copper
+    /// takes the mask's colour.
+    pub mask: Option<KicadMask>,
+    /// The source's own names for its layers, by the board's layer name (`F.Cu` -> `Top Layer`):
+    /// the imported bodies are named with them. Empty: the board's names.
+    pub layer_names: Vec<(String, String)>,
+    /// Parts drawn as an outline raised to a height (Altium's extruded bodies), not a model.
+    pub bodies: Vec<KicadBody>,
     pub color: [f32; 3],
     pub warnings: Vec<String>,
+    /// A flexible board's bending lines, in the world frame (mm, Y up): the board is built folded
+    /// along them.
+    pub bends: Vec<KicadBend>,
+    /// Material added to parts of the board beyond its own stack: a rigid-flex board's stiffeners.
+    pub stiffeners: Vec<KicadStiffener>,
+}
+
+/// A straight bending line of a flexible board: from `a` to `b` in the world frame (mm), turning
+/// the far side by `angle` degrees (positive towards the top) round a bend of inner `radius` (mm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KicadBend {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub angle: f64,
+    pub radius: f64,
+}
+
+/// A part's body as an outline (board frame, mm) standing on its side's face from `standoff` to
+/// `height` (mm, away from the board): a part with no model. A part may have several, which come
+/// in as one body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KicadBody {
+    pub reference: String,
+    /// The part's footprint: its component's name.
+    pub part: String,
+    pub outline: Vec<[f64; 2]>,
+    pub standoff: f64,
+    pub height: f64,
+    pub back: bool,
+    pub color: Option<[f32; 3]>,
+    /// The part's rotation (degrees, counter-clockwise in the world frame seen from its side):
+    /// parts of one footprint turned differently share one component.
+    pub turn: f64,
+}
+
+/// The solder mask over a board's faces, front then back: whether the board's own stack has it on
+/// that face (a rigid section says for itself), and the openings drawn in it besides its exposed
+/// pads, in the world frame (mm).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KicadMask {
+    pub faces: [bool; 2],
+    pub openings: [Vec<Vec<[f64; 2]>>; 2],
+}
+
+/// A stiffener: `outline` in the world frame (mm) less the `cut` areas and anything outside the
+/// board, `thickness` (mm) of material on the board's bottom (`below`) or top, outside its copper.
+/// `name` names its body ("Stiffener", or "Rigid section" for a rigid part's extra layers). A
+/// rigid section `carries` the board's outer layers on its side: that side's copper, silkscreen
+/// and parts over it sit on its outer face, and the vias through it reach that face.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KicadStiffener {
+    pub name: String,
+    pub carries: bool,
+    pub outline: Vec<[f64; 2]>,
+    pub cut: Vec<Vec<[f64; 2]>>,
+    pub thickness: f64,
+    pub below: bool,
+    /// A rigid section whose stack has solder mask on its outer face.
+    pub masked: bool,
 }
 
 /// A file stored in the board's `embedded_files` block (board level or inside a footprint).
@@ -350,6 +432,11 @@ pub struct KicadPad {
     /// `(drill … (offset dx dy))`. The hole stays at `at`.
     pub offset: [f64; 2],
     pub roundrect_ratio: f64,
+    /// A custom shape's copper, in the pad's own frame (as `at`, before its rotation): its outline
+    /// loops, used in place of `shape` and `size` when there is one.
+    pub custom: Vec<Vec<[f64; 2]>>,
+    /// How far the solder mask's opening over it reaches past its copper all round (mm).
+    pub mask_margin: f64,
 }
 
 /// A polyline of a schematic or copper object in its containing frame.
@@ -376,6 +463,8 @@ pub struct KicadVia {
     /// Whether the solder mask covers it on the front and on the back: its own setting, or the
     /// board's (`(setup (tenting …))`) where it has none.
     pub tented: [bool; 2],
+    /// How far the solder mask's opening over it (where it is not tented) reaches past its copper.
+    pub mask_margin: f64,
 }
 
 impl KicadVia {
@@ -576,8 +665,18 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         drills: Vec::new(),
         embedded_files: Vec::new(),
         inner_layers: Vec::new(),
+        inner_foils: Vec::new(),
+        round_silk: false,
+        traces_into_pads: false,
+        group_parts: false,
+        curves: Curves::default(),
+        mask: None,
+        layer_names: Vec::new(),
+        bodies: Vec::new(),
         color,
         warnings: Vec::new(),
+        bends: Vec::new(),
+        stiffeners: Vec::new(),
     };
     let mut segments = Vec::new();
     let mut model_count = 0usize;
@@ -1051,7 +1150,7 @@ fn default_layer_name(layer: &str) -> &str {
 }
 
 /// Every drilled hole of the board's pads and vias, in the board frame.
-fn board_drills(board: &KicadBoard) -> Vec<KicadDrill> {
+pub(crate) fn board_drills(board: &KicadBoard) -> Vec<KicadDrill> {
     let mut drills = Vec::new();
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
@@ -1125,7 +1224,7 @@ fn reaches_an_outline(outlines: &[Vec<[f64; 2]>], drill: &KicadDrill) -> bool {
 }
 
 /// The matrix that maps a board point (KiCad's Y down) to SolidCraft's Y up.
-fn board_to_world() -> Mat {
+pub(crate) fn board_to_world() -> Mat {
     let mut m = solidcraft_doc::IDENTITY;
     m[1][1] = -1.0;
     m
@@ -1193,7 +1292,7 @@ fn reserve_outline_segments(out: &mut Vec<Seg2>, count: usize) -> Result<()> {
 }
 
 /// Turn a stroke into segments in its containing frame, applying `transform`.
-fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) -> Result<()> {
+pub(crate) fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<Seg2>) -> Result<()> {
     if let Some(circular) = &stroke.circular {
         match circular.as_slice() {
             [c, e] => {
@@ -1251,7 +1350,7 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
             None => return None,
         },
         "gr_circle" => match (point_of(expr, "center"), point_of(expr, "end")) {
-            (Some(c), Some(e)) => circle_points(c, distance2(c, e)),
+            (Some(c), Some(e)) => circle_points(c, distance2(c, e), Curves::default()),
             _ => return None,
         },
         "gr_poly" => poly_points(expr)?,
@@ -1315,11 +1414,38 @@ fn distance2(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2)).sqrt()
 }
 
-fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+/// How finely circles and round ends are drawn: with chords of about [`CURVE_TOLERANCE`] whatever
+/// the radius (as KiCad boards are), or, with an `error`, with as few as stay within it (mm) of the
+/// curve, and never more.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Curves {
+    pub error: Option<f64>,
+}
+
+impl Curves {
+    /// The chords of an arc turning by `sweep`, where the board's usual count is `fine`.
+    fn steps(self, radius: f64, sweep: f64, fine: usize) -> usize {
+        let Some(error) = self.error.filter(|e| e.is_finite() && *e > 0.0) else { return fine };
+        let chords = Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep }.chords(error);
+        if chords.is_finite() { (chords.ceil() as usize).clamp(1, fine.max(1)) } else { fine }
+    }
+
+    /// The chords of a whole circle, at least the eight that still look round.
+    fn circle_steps(self, radius: f64, fine: usize) -> usize {
+        self.steps(radius, std::f64::consts::TAU, fine).max(8)
+    }
+
+    /// The error a drawn arc (a drill's, an outline's) is sampled with.
+    fn chord(self) -> f64 {
+        self.error.filter(|e| e.is_finite() && *e > 0.0).unwrap_or(PLATE_CHORD)
+    }
+}
+
+fn circle_points(center: [f64; 2], radius: f64, curves: Curves) -> Vec<[f64; 2]> {
     if !(radius.is_finite() && radius > 1e-6) {
         return Vec::new();
     }
-    let n = ((std::f64::consts::TAU * radius / CURVE_TOLERANCE).ceil() as usize).clamp(8, MAX_CURVE_SEGMENTS);
+    let n = curves.circle_steps(radius, ((std::f64::consts::TAU * radius / CURVE_TOLERANCE).ceil() as usize).clamp(8, MAX_CURVE_SEGMENTS));
     (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
@@ -1433,7 +1559,7 @@ fn parse_via(expr: &Expr<'_>, tented: [bool; 2], warnings: &mut Vec<String>) -> 
         return None;
     }
     let layers = field(expr, "layers").map(|e| children(e).iter().skip(1).filter_map(atom).map(str::to_string).collect()).unwrap_or_default();
-    Some(KicadVia { at, size, drill, layers, tented: tenting(expr, tented) })
+    Some(KicadVia { at, size, drill, layers, tented: tenting(expr, tented), mask_margin: 0.0 })
 }
 
 /// The details a contour can lose before it is extruded (mm): KiCad's fills leave repeated
@@ -1620,7 +1746,7 @@ fn outline_join_given_up(warnings: &mut Vec<String>) -> Vec<Loop2> {
     Vec::new()
 }
 
-fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<Loop2> {
+pub(crate) fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<Loop2> {
     let segments: Vec<_> = curves
         .iter()
         .map(|s| {
@@ -1898,7 +2024,7 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
     let loops = outline_loops(board)?;
     let mut cut_notes = Vec::new();
     let regions = regions_from_loops_noted(loops.clone(), Some(&board.drills), &mut cut_notes);
-    let parts = match extrude_regions(&regions, 0.0, thickness) {
+    let parts = match extrude_regions(&regions, 0.0, thickness, board.curves) {
         Ok(parts) => {
             notes.append(&mut cut_notes);
             parts
@@ -1908,7 +2034,7 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
             if !board.drills.is_empty() {
                 notes.push("the board's drilled holes could not be cut: the board is built without them".into());
             }
-            extrude_regions(&regions_from_loops(loops, None), 0.0, thickness)?
+            extrude_regions(&regions_from_loops(loops, None), 0.0, thickness, board.curves)?
         }
     };
     // One body: the board's areas, at the height it stands at.
@@ -2019,7 +2145,13 @@ fn report_import(step: usize) {
 /// Read a board and its referenced STEP/VRML models into one mesh feature and placement plan.
 pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadLoader<'_>) -> Result<KicadImport> {
     report_import(0);
-    let mut board = parse_kicad_board_with(bytes, file, options.clone())?;
+    let board = parse_kicad_board_with(bytes, file, options.clone())?;
+    build_board(board, file, options, load)
+}
+
+/// Build a parsed board (KiCad's, or another reader's filled into the same structure): the
+/// substrate, the footprints' models, the copper and the silkscreen, as `options` asks.
+pub(crate) fn build_board(mut board: KicadBoard, file: &str, options: &KicadOptions, load: KicadLoader<'_>) -> Result<KicadImport> {
     keep_holes(&mut board, options.holes);
     report_import(1);
     let corner = board_corner(&board);
@@ -2028,7 +2160,12 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     let mut meshes = Vec::new();
     let mut plan = crate::MeshPlan::default();
     let mut board_step = None;
-    if options.representation == KicadRepresentation::Brep {
+    // A folded board is bent as a mesh: its exact solid is built flat.
+    let bent = !board.bends.is_empty();
+    if bent && options.representation == KicadRepresentation::Brep {
+        warnings.push("the board is folded along its bending lines, so it comes in as a mesh".into());
+    }
+    if options.representation == KicadRepresentation::Brep && !bent {
         match board_solid(&board, thickness, options.copper != KicadCopper::None) {
             Ok((step, holes_lost, notes)) => {
                 warnings.extend(notes);
@@ -2057,6 +2194,10 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     // beside it: a footprint that names both forms of one model has one model, built once.
     let mut files = std::collections::HashMap::<(std::path::PathBuf, [u64; 10]), usize>::new();
     let mut totals = (0usize, 0usize);
+    // Each STEP file's meshes in its own frame, read once: a model placed turned several ways is
+    // one file read, then moved into each placement's frame.
+    let mut read_models =
+        std::collections::HashMap::<std::path::PathBuf, std::result::Result<(Vec<solidcraft_doc::MeshData>, (usize, usize)), String>>::new();
     let mut embedded_cache = EmbeddedCache::new(&board);
     if options.components {
         for footprint in &board.footprints {
@@ -2138,10 +2279,28 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                             continue;
                         }
                     };
-                    let text = String::from_utf8_lossy(&model_bytes);
-                    match step_model_meshes(&text, model_label(&model_path), &mut totals) {
-                        Ok((meshes, notes)) => (meshes, None, notes),
-                        Err(reason) => (Vec::new(), Some(reason), Vec::new()),
+                    match read_models.get(&file_key.0) {
+                        // Read before for another placement: its notes were given then.
+                        Some(Ok((meshes, size))) => {
+                            totals = (totals.0.saturating_add(size.0), totals.1.saturating_add(size.1));
+                            if totals.0 > MAX_MODEL_VERTICES || totals.1 > MAX_MODEL_TRIANGLES {
+                                (Vec::new(), Some("the models are too large to import".to_string()), Vec::new())
+                            } else {
+                                (meshes.clone(), None, Vec::new())
+                            }
+                        }
+                        Some(Err(reason)) => (Vec::new(), Some(reason.clone()), Vec::new()),
+                        None => {
+                            let text = String::from_utf8_lossy(&model_bytes);
+                            let before = totals;
+                            let read = step_model_meshes(&text, model_label(&model_path), &mut totals);
+                            let size = (totals.0.saturating_sub(before.0), totals.1.saturating_sub(before.1));
+                            read_models.insert(file_key.0.clone(), read.as_ref().map(|(meshes, _)| (meshes.clone(), size)).map_err(Clone::clone));
+                            match read {
+                                Ok((meshes, notes)) => (meshes, None, notes),
+                                Err(reason) => (Vec::new(), Some(reason), Vec::new()),
+                            }
+                        }
                     }
                 };
                 warnings.extend(notes);
@@ -2187,6 +2346,11 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
             }
         }
     }
+    // Parts with no model: each part's outlines raised to their heights on its side's face, a
+    // body per outline in a component that parts alike share, placed as a model part is.
+    if options.components {
+        build_part_bodies(&board, thickness, &mut meshes, &mut plan, &mut warnings);
+    }
     report_import(3);
     if options.copper != KicadCopper::None {
         for (plate, name, color) in copper_meshes(&board, thickness, options.copper, &mut warnings) {
@@ -2201,7 +2365,14 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     }
     report_import(4);
     if options.silkscreen {
-        for (plate, layer) in silkscreen_meshes(&board, thickness, &mut warnings) {
+        // On modelled copper the ink lies on the foil's top, not inside it on the bare board.
+        let lift = if options.copper == KicadCopper::Mesh && thickness >= COPPER_THICKNESS {
+            // ...and on the solder mask over it, when the mask is a layer of its own.
+            COPPER_THICKNESS + if board.mask.is_some() { MASK_THICKNESS } else { 0.0 }
+        } else {
+            0.0
+        };
+        for (plate, layer) in silkscreen_meshes(&board, thickness, lift, &mut warnings) {
             for (index, (positions, triangles)) in plate.into_meshes().into_iter().enumerate() {
                 let name = if index == 0 { format!("Silkscreen {layer}") } else { format!("Silkscreen {layer} ({})", index + 1) };
                 meshes.push(mesh_data(name, positions, triangles, Some([0.92, 0.92, 0.90])));
@@ -2209,10 +2380,117 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
             }
         }
     }
+    // The solder mask's openings on each face (its exposed pads and the openings drawn), when the
+    // mask is a layer of its own over modelled copper.
+    let mask_openings: Option<[Vec<Vec<[f64; 2]>>; 2]> = board.mask.as_ref().filter(|_| options.copper == KicadCopper::Mesh).map(|mask| {
+        let mut out = mask.openings.clone();
+        for (side, openings) in out.iter_mut().enumerate() {
+            openings.extend(exposed_pad_outlines(&board, side == 0));
+        }
+        out
+    });
+    // Stiffeners, outside the copper on their side.
+    let mut lifts: Vec<(Vec<Region2>, f64)> = Vec::new();
+    for (index, stiffener) in board.stiffeners.iter().enumerate() {
+        if !(stiffener.thickness.is_finite() && stiffener.thickness > 0.0) {
+            continue;
+        }
+        // A rigid section's thickness includes its outer copper, which is built as copper on its
+        // face: the laminate stops one copper layer short of it. It lies on the flex itself, as
+        // the board's copper on that side moves out onto it; a stiffener stays clear of the copper.
+        let (laminate, gap) = if stiffener.carries {
+            ((stiffener.thickness - COPPER_THICKNESS).max(COPPER_THICKNESS), 0.0)
+        } else {
+            (stiffener.thickness, COPPER_THICKNESS)
+        };
+        let (z0, z1) = if stiffener.below { (-gap - laminate, -gap) } else { (thickness + gap, thickness + gap + laminate) };
+        let mut plate = Plate { curves: board.curves, ..Default::default() };
+        let regions = match stiffener_regions(&board, stiffener) {
+            Ok(regions) => regions,
+            Err(e) => {
+                warnings.push(format!("{} kept its whole outline: {e}", stiffener.name));
+                clean_loop(&stiffener.outline).map(|outer| Region2 { outer, holes: Vec::new() }).into_iter().collect()
+            }
+        };
+        for region in &regions {
+            plate.add_region(region, z0, z1);
+        }
+        // Its solder mask lies over the copper on its outer face, out to its edge.
+        let mut mask = Plate { curves: board.curves, ..Default::default() };
+        if let Some(openings) = mask_openings.as_ref().filter(|_| stiffener.carries && stiffener.masked) {
+            let side = usize::from(stiffener.below);
+            let (m0, m1) = if stiffener.below {
+                (z0 - COPPER_THICKNESS - MASK_THICKNESS, z0 - COPPER_THICKNESS)
+            } else {
+                (z1 + COPPER_THICKNESS, z1 + COPPER_THICKNESS + MASK_THICKNESS)
+            };
+            match cut_regions(regions.clone(), &openings[side]) {
+                Ok(area) => area.iter().for_each(|region| mask.add_region(region, m0, m1)),
+                Err(e) => warnings.push(format!("the solder mask on {} is left out: {e}", stiffener.name)),
+            }
+        }
+        if stiffener.carries {
+            // What it carries is found by its own area, holes and all: a part over a hole in it
+            // (one that reaches through the board) still stands on it.
+            let area: Vec<Region2> = clean_loop(&stiffener.outline)
+                .map(|outer| Region2 { outer, holes: stiffener.cut.iter().filter_map(|c| clean_loop(c)).collect() })
+                .into_iter()
+                .collect();
+            lifts.push((area, if stiffener.below { -laminate } else { laminate }));
+        }
+        for (piece, (positions, triangles)) in plate.into_meshes().into_iter().enumerate() {
+            let base = if stiffener.name.trim().is_empty() { "Stiffener" } else { stiffener.name.trim() };
+            let name = if index == 0 && piece == 0 { base.to_string() } else { format!("{base} ({})", index + piece + 1) };
+            meshes.push(mesh_data(name, positions, triangles, Some(STIFFENER_COLOR)));
+            plan.bodies.push(None);
+        }
+        for (positions, triangles) in mask.into_meshes() {
+            let layer = if stiffener.below { "B.Mask" } else { "F.Mask" };
+            meshes.push(mesh_data(format!("Solder mask {layer}"), positions, triangles, Some(board.color)));
+            plan.bodies.push(None);
+        }
+    }
+    // The board's own faces' solder mask, over their copper, less the rigid sections (each has
+    // its own, on its face).
+    if let (Some(mask), Some(openings)) = (board.mask.as_ref(), mask_openings.as_ref()) {
+        for (side, (face, openings)) in mask.faces.iter().zip(openings.iter()).enumerate() {
+            if !face {
+                continue;
+            }
+            let rigid: Vec<Region2> = lifts.iter().filter(|(_, dz)| (*dz < 0.0) == (side == 1)).flat_map(|(area, _)| area.iter().cloned()).collect();
+            let area = outline_loops(&board).map(|loops| regions_from_loops_noted(loops, Some(&board.drills), &mut Vec::new()));
+            let area = area.and_then(|area| cut_area(area, rigid)).and_then(|area| cut_regions(area, openings));
+            let (m0, m1) = if side == 0 {
+                (thickness + COPPER_THICKNESS, thickness + COPPER_THICKNESS + MASK_THICKNESS)
+            } else {
+                (-COPPER_THICKNESS - MASK_THICKNESS, -COPPER_THICKNESS)
+            };
+            let mut plate = Plate { curves: board.curves, ..Default::default() };
+            match area {
+                Ok(area) => area.iter().for_each(|region| plate.add_region(region, m0, m1)),
+                Err(e) => warnings.push(format!("the board's solder mask is left out: {e}")),
+            }
+            for (positions, triangles) in plate.into_meshes() {
+                let layer = if side == 0 { "F.Mask" } else { "B.Mask" };
+                meshes.push(mesh_data(format!("Solder mask {layer}"), positions, triangles, Some(board.color)));
+                plan.bodies.push(None);
+            }
+        }
+    }
+    for (regions, dz) in &lifts {
+        lift_onto_rigid(regions, *dz, thickness, &mut meshes, &mut plan);
+    }
+    if bent {
+        fold_board(&board, thickness, &mut meshes, &mut plan, &mut warnings);
+    }
     report_import(5);
+    name_by_source_layers(&mut meshes, &board.layer_names);
     let warnings = collapse_repeats(warnings);
     let body_names: Vec<String> = meshes.iter().map(|mesh| mesh.name.clone()).collect();
     let file_name = Path::new(file).file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    if board.group_parts {
+        plan = grouped_parts(plan);
+    }
     let feature = crate::MeshFeature {
         name: board.name.clone(),
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
@@ -2220,6 +2498,33 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
         warnings,
     };
     Ok(KicadImport { feature, plan, board_step, corner })
+}
+
+/// Name the layers' bodies (`Copper F.Cu pads`, `Silkscreen B.SilkS`, `Solder mask F.Mask`) with
+/// the source's own layer names (`Top Layer pads`, `Bottom Overlay`, `Top Solder`), where it has
+/// them; the vias are then just `Vias`. Names that come out alike are told apart by number.
+fn name_by_source_layers(meshes: &mut [solidcraft_doc::MeshData], names: &[(String, String)]) {
+    for mesh in meshes.iter_mut().filter(|_| !names.is_empty()) {
+        let renamed = names.iter().find_map(|(layer, source)| {
+            ["Copper ", "Silkscreen ", "Solder mask "].iter().find_map(|kind| {
+                let rest = mesh.name.strip_prefix(kind)?.strip_prefix(layer.as_str())?;
+                (rest.is_empty() || rest.starts_with(' ')).then(|| format!("{source}{rest}"))
+            })
+        });
+        let renamed = renamed.or_else(|| mesh.name.strip_prefix("Copper vias").map(|rest| format!("Vias{rest}")));
+        if let Some(name) = renamed {
+            mesh.name = name;
+        }
+    }
+    // Several bodies of one layer (a mask on each rigid section and on the flex) are numbered.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for mesh in meshes.iter_mut() {
+        let count = seen.entry(mesh.name.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            mesh.name = format!("{} ({count})", mesh.name);
+        }
+    }
 }
 
 /// The lower-left corner of the board's outline: the smallest X and Y over the closed Edge.Cuts
@@ -2557,6 +2862,458 @@ fn file_id(path: &str) -> std::path::PathBuf {
 /// Place a built model in a footprint, once per footprint: a footprint that names one model more
 /// than once (both formats of the same file, say) shows it once. The placement is named after the
 /// footprint's reference (none when it has none).
+/// Move what a rigid section carries onto its outer face: on its top (`dz` up) or bottom (`dz`
+/// down), the board's outer copper and silkscreen over it, the vias' ends on that side, and the
+/// parts standing on that face over it.
+fn lift_onto_rigid(regions: &[Region2], dz: f64, thickness: f64, meshes: &mut [solidcraft_doc::MeshData], plan: &mut crate::MeshPlan) {
+    if !(dz.is_finite() && dz != 0.0) || regions.is_empty() {
+        return;
+    }
+    let prepared: Vec<_> = regions.iter().map(|r| r.prepared()).collect();
+    let within = |x: f64, y: f64| prepared.iter().any(|r| r.contains(Vec2::new(x, y)));
+    let top = dz > 0.0;
+    let (layer_copper, layer_silk) = if top { ("F.Cu", "F.SilkS") } else { ("B.Cu", "B.SilkS") };
+    let mid = 0.5 * thickness;
+    for (mesh, owner) in meshes.iter_mut().zip(plan.bodies.iter()) {
+        if owner.is_some() {
+            continue;
+        }
+        let outer = mesh.name.contains(layer_copper) || mesh.name.contains(layer_silk);
+        let vias = mesh.name.starts_with("Copper vias");
+        if !(outer || vias) {
+            continue;
+        }
+        let mut positions = mesh.positions.to_vec();
+        for p in positions.as_chunks_mut::<3>().0 {
+            // A via moves only its end on this side: it stretches through the rigid section.
+            let this_side = outer || (p[2] > mid) == top;
+            if this_side && within(p[0], p[1]) {
+                p[2] += dz;
+            }
+        }
+        mesh.positions = positions.into();
+    }
+    for index in 0..plan.places.len() {
+        let Some(at) = place_anchor(plan, meshes, index) else { continue };
+        let place = &mut plan.places[index];
+        if (place.transform[3][2] > mid) == top && within(at[0], at[1]) {
+            place.transform[3][2] += dz;
+        }
+    }
+}
+
+/// Where a part sits on the board: the middle of its placed meshes' box, in the board's plane
+/// (a part's model may carry its offset in its own meshes, so its placement's origin can lie far
+/// from it); its placement's origin when it has no mesh.
+fn place_anchor(plan: &crate::MeshPlan, meshes: &[solidcraft_doc::MeshData], index: usize) -> Option<[f64; 2]> {
+    let place = plan.places.get(index)?;
+    let t = &place.transform;
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for (mesh, owner) in meshes.iter().zip(plan.bodies.iter()) {
+        if *owner != Some(place.slot) {
+            continue;
+        }
+        for p in mesh.positions.as_chunks::<3>().0 {
+            for k in 0..2 {
+                let v = t[0][k] * p[0] + t[1][k] * p[1] + t[2][k] * p[2] + t[3][k];
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+    }
+    if lo[0].is_finite() && hi[0].is_finite() && lo[1].is_finite() && hi[1].is_finite() {
+        Some([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])])
+    } else {
+        Some([t[3][0], t[3][1]])
+    }
+}
+
+/// A stiffener's area: its outline less its cut areas, within the board (its cutouts and drilled
+/// holes taken out).
+/// `area` less the closed `loops` (holes and openings). Openings that overlap are merged first
+/// (small booleans); one wholly inside a region, clear of the region's holes but those it
+/// swallows (a via's drill), then becomes a hole of that region as it is. Only the rest go through
+/// a boolean with the whole area, which is slow on a mask's large outline.
+fn cut_regions(area: Vec<Region2>, loops: &[Vec<[f64; 2]>]) -> Result<Vec<Region2>> {
+    use solidcraft_kernel::api::BoolOp;
+    type Bounds = [f64; 4];
+    let bounds = |points: &mut dyn Iterator<Item = [f64; 2]>| -> Bounds {
+        points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+            [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+        })
+    };
+    let of_loop = |l: &Loop2| bounds(&mut l.polyline(1e-3).iter().map(|p| [p.x, p.y]));
+    let overlap = |a: Bounds, b: Bounds| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let area_bounds: Vec<Bounds> = area.iter().map(|r| of_loop(&r.outer)).collect();
+    // The openings near the area, in groups of those whose boxes overlap (one after another).
+    let cuts: Vec<(Region2, Bounds)> = loops
+        .iter()
+        .filter_map(|c| clean_loop(c).map(|outer| (Region2 { outer, holes: Vec::new() }, bounds(&mut c.iter().copied()))))
+        .filter(|(_, b)| area_bounds.iter().any(|a| overlap(*a, *b)))
+        .collect();
+    let mut group: Vec<usize> = (0..cuts.len()).collect();
+    let root = |group: &Vec<usize>, mut i: usize| {
+        while let Some(&up) = group.get(i) {
+            if up == i {
+                break;
+            }
+            i = up;
+        }
+        i
+    };
+    for i in 0..cuts.len() {
+        for j in (i + 1)..cuts.len() {
+            let (Some((_, a)), Some((_, b))) = (cuts.get(i), cuts.get(j)) else { continue };
+            if overlap(*a, *b) {
+                let (ri, rj) = (root(&group, i), root(&group, j));
+                if let Some(slot) = group.get_mut(rj) {
+                    *slot = ri;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<Region2>> = BTreeMap::new();
+    for (i, (region, _)) in cuts.iter().enumerate() {
+        groups.entry(root(&group, i)).or_default().push(region.clone());
+    }
+    let mut merged: Vec<Region2> = Vec::new();
+    for members in groups.into_values() {
+        if members.len() == 1 {
+            merged.extend(members);
+            continue;
+        }
+        match solidcraft_kernel::planar_regions_boolean_with_history(&members[..1], &members[1..], BoolOp::Union, 1e-6) {
+            Ok(out) => merged.extend(out.into_iter().map(|r| r.region)),
+            Err(_) => merged.extend(members),
+        }
+    }
+    let mut area = area;
+    let mut rest: Vec<Region2> = Vec::new();
+    for opening in merged {
+        let points: Vec<[f64; 2]> = opening.outer.polyline(1e-3).iter().map(|p| [p.x, p.y]).collect();
+        let b = bounds(&mut points.iter().copied());
+        let home = opening.holes.is_empty().then(|| {
+            area.iter().position(|region| {
+                let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).iter().map(|p| [p.x, p.y]).collect();
+                points.iter().all(|p| point_in_polygon(Vec2::new(p[0], p[1]), &outline))
+            })
+        });
+        let Some(region) = home.flatten().and_then(|home| area.get_mut(home)) else {
+            rest.push(opening);
+            continue;
+        };
+        // The region's holes it meets become one hole with it: one wholly inside it is swallowed,
+        // one partly inside is merged with it (a small boolean).
+        let met: Vec<usize> = region.holes.iter().enumerate().filter(|(_, hole)| overlap(b, of_loop(hole))).map(|(k, _)| k).collect();
+        let partly: Vec<Region2> = met
+            .iter()
+            .filter_map(|&k| region.holes.get(k))
+            .filter(|hole| !hole.polyline(1e-3).iter().all(|p| point_in_polygon(*p, &points)))
+            .map(|hole| Region2 { outer: hole.clone(), holes: Vec::new() })
+            .collect();
+        let hole = if partly.is_empty() {
+            Some(opening.outer.clone())
+        } else {
+            solidcraft_kernel::planar_regions_boolean_with_history(std::slice::from_ref(&opening), &partly, BoolOp::Union, 1e-6).ok().and_then(
+                |out| match out.as_slice() {
+                    [one] if one.region.holes.is_empty() => Some(one.region.outer.clone()),
+                    _ => None,
+                },
+            )
+        };
+        let Some(hole) = hole else {
+            rest.push(opening);
+            continue;
+        };
+        for k in met.into_iter().rev() {
+            if k < region.holes.len() {
+                region.holes.remove(k);
+            }
+        }
+        region.holes.push(hole);
+    }
+    if rest.is_empty() {
+        return Ok(area);
+    }
+    // The rest are cut from the regions' outlines alone, with the holes they meet; the other holes
+    // go back into the region that holds them. A boolean with every hole is far slower.
+    let rest_bounds: Vec<Bounds> = rest.iter().map(|r| of_loop(&r.outer)).collect();
+    let mut kept_holes: Vec<Loop2> = Vec::new();
+    let mut outlines: Vec<Region2> = Vec::with_capacity(area.len());
+    for region in area {
+        for hole in region.holes {
+            let hb = of_loop(&hole);
+            if rest_bounds.iter().any(|b| overlap(*b, hb)) {
+                rest.push(Region2 { outer: hole, holes: Vec::new() });
+            } else {
+                kept_holes.push(hole);
+            }
+        }
+        outlines.push(Region2 { outer: region.outer, holes: Vec::new() });
+    }
+    let mut out = cut_area(outlines, rest)?;
+    for hole in kept_holes {
+        let Some(at) = hole.polyline(1e-3).first().copied() else { continue };
+        let home = out.iter_mut().find(|r| {
+            let outline: Vec<[f64; 2]> = r.outer.polyline(1e-3).iter().map(|p| [p.x, p.y]).collect();
+            point_in_polygon(at, &outline)
+        });
+        if let Some(region) = home {
+            region.holes.push(hole);
+        }
+    }
+    Ok(out)
+}
+
+/// `area` less the regions `cut`.
+fn cut_area(area: Vec<Region2>, cut: Vec<Region2>) -> Result<Vec<Region2>> {
+    use solidcraft_kernel::api::BoolOp;
+    if cut.is_empty() || area.is_empty() {
+        return Ok(area);
+    }
+    solidcraft_kernel::planar_regions_boolean_with_history(&area, &cut, BoolOp::Cut, 1e-6)
+        .map(|out| out.into_iter().map(|r| r.region).collect())
+        .map_err(|e| IoError::Invalid(format!("its openings could not be cut: {e}")))
+}
+
+/// The copper of every pad on a face (`front`, else the back) whose solder mask is opened over
+/// it, in the world frame.
+fn exposed_pad_outlines(board: &KicadBoard, front: bool) -> Vec<Vec<[f64; 2]>> {
+    let (copper, mask) = if front { ("F.Cu", "F.Mask") } else { ("B.Cu", "B.Mask") };
+    let mut outlines = Vec::new();
+    for footprint in &board.footprints {
+        let transform = footprint_world(footprint);
+        for pad in &footprint.pads {
+            let on_face = pad.layers.iter().any(|l| l == copper || l == "*.Cu" || l == "F&B.Cu");
+            if !(on_face && mask_open(pad, mask)) {
+                continue;
+            }
+            for loop_ in pad_loops(&mask_opening(pad), board.curves) {
+                let moved: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
+                if moved.len() >= 3 {
+                    outlines.push(moved);
+                }
+            }
+        }
+    }
+    // Vias the mask leaves open on this face.
+    let frame = board_to_world();
+    for via in board.vias.iter().filter(|via| !via.tented[usize::from(!front)]) {
+        let at = apply2(&frame, via.at[0], via.at[1]);
+        let radius = 0.5 * via.size + via.mask_margin.max(0.0);
+        if radius > 0.0 {
+            outlines.push(circle_points(at, radius, board.curves));
+        }
+    }
+    outlines
+}
+
+/// The solder mask's opening over `pad`: the pad's shape grown by its mask margin.
+fn mask_opening(pad: &KicadPad) -> KicadPad {
+    let margin = pad.mask_margin;
+    if !margin.is_finite() || margin.abs() < 1e-9 {
+        return pad.clone();
+    }
+    let size = [(pad.size[0] + 2.0 * margin).max(1e-3), (pad.size[1] + 2.0 * margin).max(1e-3)];
+    // A rounded corner grows with the pad: its radius by the margin.
+    let radius = pad.roundrect_ratio * pad.size[0].min(pad.size[1]) + margin;
+    let roundrect_ratio = (radius.max(0.0) / size[0].min(size[1])).clamp(0.0, 0.5);
+    let custom = pad.custom.iter().map(|outline| grow_outline(outline, margin)).collect();
+    KicadPad { size, roundrect_ratio, custom, ..pad.clone() }
+}
+
+/// Most edges of a covered trace's outline that its bare parts are cut from: more is a pour, whose
+/// cut is slow (it takes the openings as holes instead).
+const LARGE_TRACE: usize = 2_000;
+
+/// How much wider than the drill (mm) copper lying over a drilled hole is cut back: it then ends
+/// within the ring round the hole and is united with it, where an edge on the ring's own can defeat
+/// the layer's union.
+const DRILL_CLEAR: f64 = 0.005;
+
+/// `copper` less `cuts`, or `None` when the boolean cannot do it. An outline that touches itself (a
+/// trace round a tight corner) can come back as a sliver or as nothing at all, and as a success:
+/// what is left is held against the area the cuts can take, found by clipping.
+fn cut_copper(copper: &[Region2], cuts: &[Region2]) -> Option<Vec<Region2>> {
+    use solidcraft_kernel::api::BoolOp;
+    let left: Vec<Region2> =
+        solidcraft_kernel::planar_regions_boolean_with_history(copper, cuts, BoolOp::Cut, 1e-6).ok()?.into_iter().map(|r| r.region).collect();
+    let total = |regions: &[Region2]| regions.iter().map(Region2::area).sum::<f64>();
+    let taken = |region: &Region2, cut: &Region2| match clip_by_convex(&region.outer, &cut.outer) {
+        Some(parts) => parts.iter().map(|part| part.signed_area().abs()).sum(),
+        None => cut.outer.signed_area().abs(),
+    };
+    let most: f64 = copper.iter().map(|region| cuts.iter().map(|cut| taken(region, cut)).sum::<f64>()).sum();
+    let (before, after) = (total(copper), total(&left));
+    let slack = 1e-6 + 1e-4 * before;
+    (after >= before - most - slack && after <= before + slack).then_some(left)
+}
+
+/// A drilled hole as copper over it is cut.
+struct DrillCut {
+    center: Vec2,
+    /// The hole, wider by [`DRILL_CLEAR`].
+    cut: Loop2,
+    /// Its inner part: copper that ends on the hole's edge, drawn within the board's error of it, is
+    /// not over it.
+    inner: Vec<Vec2>,
+    /// The box round [`DrillCut::inner`].
+    bounds: Aabb2,
+}
+
+/// The board's `drills` (see [`drill_outlines`]), ready to cut copper with.
+fn drill_cuts(drills: &[Vec<[f64; 2]>], curves: Curves) -> Vec<DrillCut> {
+    drills
+        .iter()
+        .filter_map(|drill| {
+            let center = outline_centre(drill);
+            let radius = drill.iter().map(|p| center.dist(Vec2::new(p[0], p[1]))).fold(f64::INFINITY, f64::min);
+            let within = (1.0 - 2.0 * curves.chord() / radius).max(0.5);
+            let inner: Vec<Vec2> = drill.iter().map(|p| center + (Vec2::new(p[0], p[1]) - center) * within).collect();
+            Some(DrillCut { center, cut: clean_loop(&grow_outline(drill, DRILL_CLEAR))?, bounds: inner.iter().copied().collect(), inner })
+        })
+        .collect()
+}
+
+/// `region` less the `drills` it lies over. Pours and pads are built with the holes whose centres
+/// they cover: `drilled` is that copper before its holes, and those drills are passed over, which
+/// leaves the ones its edge alone reaches over. Copper that cannot be cut stays as it is.
+fn cut_by_drills(mut region: Region2, drilled: &[Region2], drills: &[DrillCut]) -> Vec<Region2> {
+    let outline = region.outer.polyline(PLATE_CHORD).to_vec();
+    let area: Aabb2 = outline.iter().copied().collect();
+    let mut over: Vec<&DrillCut> = Vec::new();
+    let mut holes: Vec<Loop2> = Vec::new();
+    for drill in drills {
+        if !area.meets(&drill.bounds) || polylines_meet(&outline, &drill.inner) == Meeting::Apart {
+            continue;
+        }
+        let covered = |r: &Region2| {
+            let on = r.outer.contains(drill.center) || distance_to_loop(&r.outer, drill.center).is_some_and(|d| d < 1e-6);
+            on && !r.holes.iter().any(|hole| hole.contains(drill.center))
+        };
+        if drilled.iter().any(covered) {
+            continue;
+        }
+        // In a hole of the copper, whose edge may still pass over the drill.
+        if region.outer.contains(drill.center) && region.holes.iter().any(|hole| hole.contains(drill.center)) {
+            if region.holes.iter().any(|hole| polylines_meet(&hole.polyline(PLATE_CHORD), &drill.inner) == Meeting::Cross) {
+                holes.push(drill.cut.reversed());
+            }
+            continue;
+        }
+        over.push(drill);
+    }
+    region.holes.extend(holes);
+    if over.is_empty() {
+        return vec![region];
+    }
+    let cuts: Vec<Region2> = over.iter().map(|drill| Region2 { outer: drill.cut.clone(), holes: Vec::new() }).collect();
+    if region.outer.segs.len() <= LARGE_TRACE
+        && let Some(left) = cut_copper(std::slice::from_ref(&region), &cuts)
+    {
+        return left;
+    }
+    // An outline the boolean cannot read is notched on its own; its holes stay as they are.
+    for drill in over {
+        let least = region.outer.signed_area().abs() - drill.cut.signed_area().abs() - 1e-6;
+        if let Some(outer) = notch_loop(&region.outer, &drill.cut, drill.center).filter(|outer| outer.signed_area().abs() >= least) {
+            region.outer = outer;
+        }
+    }
+    vec![region]
+}
+
+/// The same of a trace with the holes of the vias at its ends.
+const LARGE_DRILLED: usize = 200;
+
+/// Edges in a pour's hole past which it is clipped to a mask opening before it is cut from it:
+/// the cut's cost is in its size.
+const LARGE_HOLE: usize = 50;
+
+fn stiffener_regions(board: &KicadBoard, stiffener: &KicadStiffener) -> Result<Vec<Region2>> {
+    use solidcraft_kernel::api::BoolOp;
+    let region = |points: &[[f64; 2]]| clean_loop(points).map(|outer| Region2 { outer, holes: Vec::new() });
+    let mut area: Vec<Region2> = region(&stiffener.outline).into_iter().collect();
+    let cut: Vec<Region2> = stiffener.cut.iter().filter_map(|c| region(c)).collect();
+    let boolean = |a: &[Region2], b: &[Region2], op: BoolOp| -> Result<Vec<Region2>> {
+        solidcraft_kernel::planar_regions_boolean_with_history(a, b, op, 1e-6)
+            .map(|out| out.into_iter().map(|r| r.region).collect())
+            .map_err(|e| IoError::Invalid(format!("its area could not be worked out: {e}")))
+    };
+    if !cut.is_empty() && !area.is_empty() {
+        area = boolean(&area, &cut, BoolOp::Cut)?;
+    }
+    // The board's own area with its drills: a hole through the board goes through its stiffeners.
+    let substrate = regions_from_loops_noted(outline_loops(board)?, Some(&board.drills), &mut Vec::new());
+    if !substrate.is_empty() && !area.is_empty() {
+        area = boolean(&area, &substrate, BoolOp::Intersect)?;
+    }
+    Ok(area)
+}
+
+/// The solder mask's thickness (mm), when it is a layer of its own: about a typical mask's.
+const MASK_THICKNESS: f64 = 0.015;
+
+/// A stiffener's colour: a pale glass-fibre laminate.
+const STIFFENER_COLOR: [f32; 3] = [0.80, 0.74, 0.52];
+
+/// Fold a flexible board along its bending lines: the board's own meshes (its substrate, copper,
+/// silkscreen and stiffeners) bend with it, and each part moves with the board under it. The
+/// board's thickness sets the neutral surface (its middle), so a bend's inner radius is the
+/// line's radius; the largest part of the board between the lines stays still.
+fn fold_board(board: &KicadBoard, thickness: f64, meshes: &mut [solidcraft_doc::MeshData], plan: &mut crate::MeshPlan, warnings: &mut Vec<String>) {
+    use cad_geom::sheet_fold::{SheetBend, SheetFold};
+    let bends: Vec<SheetBend> = board
+        .bends
+        .iter()
+        .map(|b| SheetBend {
+            origin: b.a,
+            direction: [b.b[0] - b.a[0], b.b[1] - b.a[1]],
+            angle: b.angle.to_radians(),
+            radius: b.radius + 0.5 * thickness,
+        })
+        .collect();
+    // Each line folds only the part of the board beyond it; the largest part stays. Lines that do
+    // not split the board that way fold everything on their far side.
+    let fold = match SheetFold::on_sheet(&bends, &board.outlines, 0.5 * thickness) {
+        Some(fold) => Some(fold),
+        None => {
+            warnings.push("the bending lines do not split the board into parts: each folds everything on its far side".into());
+            let candidates: Vec<[f64; 2]> = board.outlines.iter().flatten().copied().collect();
+            cad_geom::sheet_fold::farthest_from(&bends, &candidates).and_then(|root| SheetFold::new(&bends, root, 0.5 * thickness))
+        }
+    };
+    let Some(fold) = fold else {
+        warnings.push("the board's bending lines could not be read: it comes in flat".into());
+        return;
+    };
+    for (mesh, owner) in meshes.iter_mut().zip(plan.bodies.iter()) {
+        // A part's meshes sit in its own frame: the part moves instead.
+        if owner.is_some() {
+            continue;
+        }
+        let solidcraft_doc::MeshData { positions, triangles, corner_normals, fan_diagonals, .. } = mesh;
+        let folded = fold.fold_buffers(positions, triangles, CURVE_TOLERANCE);
+        (*positions, *triangles) = (folded.0.into(), folded.1.into());
+        *corner_normals = Default::default();
+        *fan_diagonals = Default::default();
+    }
+    let anchors: Vec<Option<[f64; 2]>> = (0..plan.places.len()).map(|i| place_anchor(plan, meshes, i)).collect();
+    for (place, at) in plan.places.iter_mut().zip(anchors) {
+        let Some(at) = at else { continue };
+        let m = fold.motion(at);
+        // The motion's rows as this matrix's columns (column-major, translation last).
+        let mut motion = solidcraft_doc::IDENTITY;
+        for (column, cells) in motion.iter_mut().enumerate() {
+            for (row, cell) in cells.iter_mut().take(3).enumerate() {
+                *cell = m[row][column];
+            }
+        }
+        place.transform = solidcraft_doc::mat_mul(&motion, &place.transform);
+    }
+}
+
 fn place_model(
     plan: &mut crate::MeshPlan,
     placed_here: &mut std::collections::HashSet<usize>,
@@ -2617,7 +3374,8 @@ fn mesh_data(name: String, positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, color
 /// have colours of their own (`body.color` is the body-wide style, often absent), and a mesh body
 /// shows only one colour. A body without per-face colours stays a single mesh.
 fn model_body_meshes(name: &str, body: &solidcraft_kernel::Body, color: Option<[f32; 3]>) -> Result<Vec<solidcraft_doc::MeshData>> {
-    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).map_err(|e| IoError::Invalid(format!("KiCad model: {e}")))?;
+    // As a viewport draws it: small radii (a module's half-holes) stay round, not chords.
+    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::display(0.1)).map_err(|e| IoError::Invalid(format!("KiCad model: {e}")))?;
     let painted: HashMap<usize, [f32; 3]> = body.paint().map(|p| p.faces.iter().map(|f| (f.face, f.color)).collect()).unwrap_or_default();
     let same = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| match (a, b) {
         (Some(a), Some(b)) => a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
@@ -2993,11 +3751,11 @@ const PLATE_CHORD: f64 = 0.001;
 /// repeats the one before it is dropped: a fill's outline passes the same place twice wherever its
 /// clearance gaps meet, and both visits are part of the shape, so collapsing them would cut a piece
 /// out of the fill. A loop left with no area is refused.
-fn region_loops(region: &Region2) -> Result<Vec<Vec<[f64; 2]>>> {
+fn region_loops(region: &Region2, chord: f64) -> Result<Vec<Vec<[f64; 2]>>> {
     let mut loops = Vec::with_capacity(1 + region.holes.len());
     for boundary in std::iter::once(&region.outer).chain(&region.holes) {
         let mut points: Vec<[f64; 2]> = Vec::with_capacity(boundary.segs.len() + 4);
-        for point in boundary.polyline(PLATE_CHORD).iter() {
+        for point in boundary.polyline(chord).iter() {
             let p = [point.x, point.y];
             if !(p[0].is_finite() && p[1].is_finite()) {
                 return Err(IoError::Invalid("a KiCad copper outline has a non-finite point".into()));
@@ -3030,7 +3788,7 @@ fn region_loops(region: &Region2) -> Result<Vec<Vec<[f64; 2]>>> {
 /// four faces. Two areas that meet at a single vertex share no edge, so they come back as
 /// separate meshes — one surface each, since a body whose surfaces touch at a point is not a
 /// manifold either.
-fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcraft_geom::Mesh>> {
+fn extrude_regions(regions: &[Region2], z0: f64, z1: f64, curves: Curves) -> Result<Vec<solidcraft_geom::Mesh>> {
     if regions.is_empty() {
         return Err(IoError::Invalid("nothing to extrude".into()));
     }
@@ -3040,7 +3798,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     let too_many = || IoError::Invalid("the copper has too many points to mesh".into());
     let mut items: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(regions.len());
     for region in regions {
-        items.push(region_loops(region)?);
+        items.push(region_loops(region, curves.chord())?);
     }
     let (mut points, triangles) =
         solidcraft_kernel::tessellate::triangulate_union(&items).map_err(|error| IoError::Invalid(format!("KiCad copper: {error}")))?;
@@ -3057,6 +3815,11 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
         if seen.insert(key) {
             faces.push([*a, *b, *c]);
         }
+    }
+    // Outlines that all but coincide leave needles between points no distance apart, each drawn as
+    // a line across the copper.
+    if curves.error.is_some() {
+        merge_near_points(&points, &mut faces, NEAR_POINTS);
     }
     // Since every cap's material is on its left, parts joined by a shared edge are the same
     // surface: they are grouped by that, so parts joined only at a point fall apart.
@@ -3153,6 +3916,129 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     Ok(out)
 }
 
+/// The grids (mm) a layer that cannot be filled is put on, one after another: powers of two, whose
+/// corners are exact, and all under a micrometre, far below what a board is made to.
+const RETRY_GRIDS: [f64; 4] = [1.0 / 16_384.0, 1.0 / 262_144.0, 1.0 / 32_768.0, 1.0 / 1_024.0];
+
+/// `regions` filled with `ends` as further holes of theirs: all of them, by `fill`, or else as many
+/// as `plain` can fill the layer with. Those it cannot are found by halving, and only they are left
+/// out. `None` when the regions cannot be filled even without them.
+fn with_ends<T>(
+    regions: &[Region2],
+    ends: &[(usize, Loop2)],
+    fill: &dyn Fn(&[Region2]) -> Option<T>,
+    plain: &dyn Fn(&[Region2]) -> Option<T>,
+) -> Option<T> {
+    let ended = |ends: &[&(usize, Loop2)]| {
+        let mut regions = regions.to_vec();
+        for (index, end) in ends {
+            if let Some(region) = regions.get_mut(*index) {
+                region.holes.push(end.clone());
+            }
+        }
+        regions
+    };
+    let all: Vec<&(usize, Loop2)> = ends.iter().collect();
+    if let Some(out) = fill(&ended(&all)) {
+        return Some(out);
+    }
+    if ends.is_empty() {
+        return None;
+    }
+    let mut best = plain(regions).or_else(|| fill(regions))?;
+    let mut kept: Vec<&(usize, Loop2)> = Vec::new();
+    let mut left = vec![all.as_slice()];
+    while let Some(some) = left.pop() {
+        let tried: Vec<&(usize, Loop2)> = kept.iter().chain(some).copied().collect();
+        if let Some(out) = plain(&ended(&tried)) {
+            (best, kept) = (out, tried);
+        } else if some.len() > 1 {
+            let (low, high) = some.split_at(some.len() / 2);
+            left.extend([high, low]);
+        }
+    }
+    Some(best)
+}
+
+/// `opening` as holes of the region `outline` bounds: the part near it, in pieces that are each
+/// smaller than it, as the layer's union takes a region's largest loop for its outline. None of it
+/// when it cannot be cut so.
+fn holes_within(opening: &Loop2, outline: &Loop2) -> Vec<Loop2> {
+    let size = 0.9 * outline.signed_area().abs();
+    if opening.signed_area().abs() < size {
+        return vec![opening.clone()];
+    }
+    let near = outline.polyline(1e-3).iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+        [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+    });
+    // Beyond the outline by a little, so no piece's edge lies on the outline's own.
+    let mut boxes = vec![([near[0] - 0.01, near[1] - 0.01, near[2] + 0.01, near[3] + 0.01], 0)];
+    let mut out = Vec::new();
+    while let Some(([x0, y0, x1, y1], depth)) = boxes.pop() {
+        let Some(parts) = clean_loop(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).and_then(|corners| clip_by_convex(opening, &corners)) else {
+            return Vec::new();
+        };
+        if parts.iter().all(|part| part.signed_area().abs() < size) {
+            out.extend(parts);
+        } else if depth >= 8 {
+            return Vec::new();
+        } else if x1 - x0 > y1 - y0 {
+            let middle = 0.5 * (x0 + x1);
+            boxes.extend([([x0, y0, middle, y1], depth + 1), ([middle, y0, x1, y1], depth + 1)]);
+        } else {
+            let middle = 0.5 * (y0 + y1);
+            boxes.extend([([x0, y0, x1, middle], depth + 1), ([x0, middle, x1, y1], depth + 1)]);
+        }
+    }
+    out
+}
+
+/// `regions` as polygons with every corner on a grid of `grid` mm: edges that all but touch then
+/// meet exactly or are clearly apart. What has no area left is dropped.
+fn on_grid(regions: &[Region2], chord: f64, grid: f64) -> Vec<Region2> {
+    let snapped = |boundary: &Loop2| {
+        let points: Vec<[f64; 2]> = boundary.polyline(chord).iter().map(|p| [(p.x / grid).round() * grid, (p.y / grid).round() * grid]).collect();
+        clean_loop(&points).filter(|l| l.signed_area().abs() > 0.0)
+    };
+    regions
+        .iter()
+        .filter_map(|region| Some(Region2 { outer: snapped(&region.outer)?, holes: region.holes.iter().filter_map(snapped).collect() }))
+        .collect()
+}
+
+/// `regions` (by index) in groups whose bounds overlap or touch, in the order of each group's first
+/// item: no two regions of different groups can meet.
+fn touching_groups(regions: &[Region2]) -> Vec<Vec<usize>> {
+    let bounds: Vec<[f64; 4]> = regions
+        .iter()
+        .map(|region| {
+            region.outer.polyline(PLATE_CHORD).iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+                [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+            })
+        })
+        .collect();
+    // Swept left to right: a region can only meet those that start before it ends.
+    let mut order: Vec<(usize, [f64; 4])> = bounds.into_iter().enumerate().collect();
+    order.sort_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]));
+    let mut root: Vec<usize> = (0..regions.len()).collect();
+    let near = 1e-6;
+    for (at, (i, a)) in order.iter().enumerate() {
+        for (j, b) in order.iter().skip(at + 1).take_while(|(_, b)| b[0] <= a[2] + near) {
+            if b[1] <= a[3] + near && a[1] <= b[3] + near {
+                let (x, y) = (find_root(&root, *i), find_root(&root, *j));
+                if let Some(slot) = root.get_mut(x.max(y)) {
+                    *slot = x.min(y);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for index in 0..regions.len() {
+        groups.entry(find_root(&root, index)).or_default().push(index);
+    }
+    groups.into_values().collect()
+}
+
 /// The representative of a set in a union-find whose parents are `root`.
 fn find_root(root: &[usize], mut index: usize) -> usize {
     while let Some(&up) = root.get(index) {
@@ -3162,6 +4048,96 @@ fn find_root(root: &[usize], mut index: usize) -> usize {
         index = up;
     }
     index
+}
+
+/// Points of a coarse board's fill closer than this (mm) are one: a tenth of a micrometre, far below
+/// what a board is made to.
+const NEAR_POINTS: f64 = 1e-4;
+
+/// Merge the ends of every edge of `faces` shorter than `near`, dropping the triangles on it, where
+/// the surface stays the one it was: no other triangle turns over or loses its area, and no edge
+/// comes to lie on more than two of them. An edge that cannot go is left as it is.
+fn merge_near_points(points: &[[f64; 2]], faces: &mut Vec<[u32; 3]>, near: f64) {
+    let at = |id: u32| points.get(id as usize).copied().unwrap_or([f64::NAN; 2]);
+    let edges = |face: &[u32; 3]| [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]];
+    let mut short: Vec<[u32; 2]> =
+        faces.iter().flat_map(edges).filter(|[a, b]| distance2(at(*a), at(*b)) < near).map(|[a, b]| [a.min(b), a.max(b)]).collect();
+    short.sort_unstable();
+    short.dedup();
+    if short.is_empty() {
+        return;
+    }
+    let mut around: HashMap<u32, Vec<usize>> = HashMap::with_capacity(points.len());
+    for (index, face) in faces.iter().enumerate() {
+        for id in face {
+            around.entry(*id).or_default().push(index);
+        }
+    }
+    let mut gone = vec![false; faces.len()];
+    let mut merged: HashMap<u32, u32> = HashMap::new();
+    let area = |[a, b, c]: [[f64; 2]; 3]| (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    for [a, b] in short {
+        let now = |mut id: u32| {
+            while let Some(next) = merged.get(&id) {
+                id = *next;
+            }
+            id
+        };
+        let ends = [now(a), now(b)];
+        if ends[0] == ends[1] || distance2(at(ends[0]), at(ends[1])) >= near {
+            continue;
+        }
+        let live = |id: u32| -> Vec<(usize, [u32; 3])> {
+            let on = around.get(&id).into_iter().flatten();
+            on.filter(|i| !gone.get(**i).copied().unwrap_or(true)).filter_map(|&i| faces.get(i).map(|face| (i, *face))).collect()
+        };
+        // A point's neighbours, and whether the outline passes it.
+        let ring = |on: &[(usize, [u32; 3])], id: u32| {
+            let mut sides: HashMap<u32, usize> = HashMap::new();
+            on.iter().flat_map(|(_, face)| face).filter(|other| **other != id).for_each(|other| *sides.entry(*other).or_default() += 1);
+            let open = sides.values().any(|n| *n != 2);
+            (sides, open)
+        };
+        let choice = [ends, [ends[1], ends[0]]].into_iter().find_map(|[keep, drop]| {
+            let (kept, dropped) = (live(keep), live(drop));
+            let ((near_kept, open_kept), (near_dropped, open_dropped)) = (ring(&kept, keep), ring(&dropped, drop));
+            let on_edge: Vec<usize> = dropped.iter().filter(|(_, face)| face.contains(&keep)).map(|(i, _)| *i).collect();
+            let shared = near_kept.keys().filter(|id| near_dropped.contains_key(id)).count();
+            // Two points of the outline with copper between them: merging them would pinch it.
+            let pinches = open_kept && open_dropped && on_edge.len() != 1;
+            if on_edge.is_empty() || shared != on_edge.len() || pinches {
+                return None;
+            }
+            // The outline's points stay where they are.
+            if open_dropped && !open_kept {
+                return None;
+            }
+            let moved: Vec<(usize, [u32; 3])> = dropped
+                .iter()
+                .filter(|(i, _)| !on_edge.contains(i))
+                .map(|(i, face)| (*i, face.map(|id| if id == drop { keep } else { id })))
+                .collect();
+            moved.iter().all(|(_, face)| area(face.map(at)) > 0.0).then_some((keep, drop, on_edge, moved))
+        });
+        let Some((keep, drop, on_edge, moved)) = choice else { continue };
+        for index in on_edge {
+            if let Some(slot) = gone.get_mut(index) {
+                *slot = true;
+            }
+        }
+        for (index, face) in moved {
+            if let Some(slot) = faces.get_mut(index) {
+                *slot = face;
+            }
+            around.entry(keep).or_default().push(index);
+        }
+        merged.insert(drop, keep);
+    }
+    let mut index = 0usize;
+    faces.retain(|_| {
+        index += 1;
+        !gone.get(index - 1).copied().unwrap_or(false)
+    });
 }
 
 /// How far a pinched point is moved to separate the two surfaces that meet there (mm): one unit of
@@ -3257,7 +4233,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
 /// start and its end where they are `true`, so it is every point within half its width of its
 /// centre line (#26652). An end cut off at a pad or a hole is left square. `None` when the points
 /// do not make a stroke.
-fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>) -> Option<Region2> {
+fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>, curves: Curves) -> Option<Region2> {
     let ([start_cap, end_cap], round) = (round.unwrap_or_default(), round.is_some());
     if !(width.is_finite() && width > 0.0) {
         return None;
@@ -3298,7 +4274,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
     let normal = |d: [f64; 2]| [-d[1], d[0]];
     // Round ends and corners: the points of the arc of radius `half` round `p` from angle `from`,
     // turning by `sweep`, its ends included, with chords no longer than the board's curves have.
-    let full = ((std::f64::consts::TAU * half / CURVE_TOLERANCE).ceil() as usize).clamp(8, MAX_CURVE_SEGMENTS);
+    let full = curves.circle_steps(half, ((std::f64::consts::TAU * half / CURVE_TOLERANCE).ceil() as usize).clamp(8, MAX_CURVE_SEGMENTS));
     let arc = |p: [f64; 2], from: f64, sweep: f64, out: &mut Vec<Vec2>| {
         let steps = ((sweep.abs() / std::f64::consts::TAU * full as f64).ceil() as usize).max(1);
         for i in 0..=steps {
@@ -3696,6 +4672,8 @@ struct Plate {
     /// copper (a via's ring in a pour, a trace running into its pad) comes out as one manifold
     /// body instead of separate shells that share edges.
     pieces: Vec<Piece>,
+    /// How finely its circles and round ends are drawn.
+    curves: Curves,
 }
 
 /// The regions of a plate between one pair of heights.
@@ -3703,6 +4681,9 @@ struct Piece {
     z0: f64,
     z1: f64,
     regions: Vec<Region2>,
+    /// Openings that end a pour, each with its region: holes over the ones the pour has, left out
+    /// one by one where the layer cannot be filled with them.
+    ends: Vec<(usize, Loop2)>,
 }
 
 impl Plate {
@@ -3711,26 +4692,248 @@ impl Plate {
     /// surfaces. A body is welded by position when it is built, so pieces that share a point must
     /// be separate bodies to stay manifold.
     fn into_meshes(mut self) -> Vec<(Vec<Vec3>, Vec<[u32; 3]>)> {
-        let mut out: Vec<(Vec<Vec3>, Vec<[u32; 3]>)> = Vec::new();
+        let mut out: Vec<solidcraft_geom::Mesh> = Vec::new();
+        let chord = self.curves.chord();
         for piece in std::mem::take(&mut self.pieces) {
-            match extrude_regions(&piece.regions, piece.z0, piece.z1) {
-                Ok(meshes) => out.extend(meshes.into_iter().map(|mesh| (mesh.positions, mesh.triangles))),
-                Err(_) => {
-                    // A profile the triangulator cannot fill should not cost the whole layer: the
-                    // other items still come in, each on its own.
-                    for region in &piece.regions {
-                        if let Ok(meshes) = extrude_regions(std::slice::from_ref(region), piece.z0, piece.z1) {
-                            out.extend(meshes.into_iter().map(|mesh| (mesh.positions, mesh.triangles)));
+            let filled = |regions: &[Region2]| extrude_regions(regions, piece.z0, piece.z1, self.curves).ok();
+            // Edges that all but coincide (a pour's clearance drawn on its pad's mask opening) can
+            // defeat the triangulator: a board drawn to an error is tried again on finer grids.
+            let grids: &[f64] = if self.curves.error.is_some() { &RETRY_GRIDS } else { &[] };
+            let extruded = |regions: &[Region2]| filled(regions).or_else(|| grids.iter().find_map(|grid| filled(&on_grid(regions, chord, *grid))));
+            if let Some(meshes) = with_ends(&piece.regions, &piece.ends, &extruded, &filled) {
+                out.extend(meshes);
+                continue;
+            }
+            // Too many points to fill at once, or a profile the triangulator cannot fill: copper that
+            // touches is filled together, so a pad stays one surface with the traces into it, and
+            // what lies apart joins the same meshes, since it cannot meet.
+            let first = out.len();
+            let mut left: Vec<Vec<Region2>> = Vec::new();
+            for group in touching_groups(&piece.regions) {
+                let regions: Vec<Region2> = group.iter().filter_map(|&i| piece.regions.get(i).cloned()).collect();
+                let Some(meshes) = extruded(&regions) else {
+                    left.push(regions);
+                    continue;
+                };
+                for (index, mesh) in meshes.into_iter().enumerate() {
+                    match out.get_mut(first + index) {
+                        // Too many points for one mesh's indices: a mesh of its own.
+                        Some(joined) if joined.positions.len() + mesh.positions.len() <= u32::MAX as usize => {
+                            joined.append_surface(mesh);
                         }
+                        _ => out.push(mesh),
+                    }
+                }
+            }
+            // A group that still fails: each half on its own, down to the single item that cannot be
+            // filled, so it costs the layer only itself.
+            while let Some(regions) = left.pop() {
+                if regions.len() < 2 {
+                    continue;
+                }
+                let (low, high) = regions.split_at(regions.len() / 2);
+                for half in [low, high] {
+                    match extruded(half) {
+                        Some(meshes) => out.extend(meshes),
+                        None => left.push(half.to_vec()),
                     }
                 }
             }
         }
+        let mut out: Vec<_> = out.into_iter().map(|mesh| (mesh.positions, mesh.triangles)).collect();
         // A flat plate (the overlay) has its faces already.
         if !self.triangles.is_empty() {
             out.push((self.positions, self.triangles));
         }
         out
+    }
+
+    /// Cut the drilled holes out of the copper that lies over them.
+    fn cut_drills(&mut self, drills: &[DrillCut]) {
+        for piece in &mut self.pieces {
+            piece.regions = std::mem::take(&mut piece.regions).into_iter().flat_map(|region| cut_by_drills(region, &[], drills)).collect();
+        }
+    }
+
+    /// Copy this plate's copper inside the closed `openings` onto `bare`, its heights moved by
+    /// `lift` (low, high): bare copper drawn over the covered copper it lies on. Each opening is
+    /// met with each piece of copper near it on its own, so copper the region boolean cannot read
+    /// (a pour's odd outline) costs only its own part. The bare part of a trace, or of a
+    /// pour's spokes, is taken out of this plate: left under the pad, its edges would show through.
+    /// A pour that fills an opening stays under it, as it has no edge there. The pieces that could
+    /// not be read.
+    fn bare_in(&mut self, openings: &[Vec<[f64; 2]>], bare: &mut Plate, lift: [f64; 2]) -> usize {
+        use solidcraft_kernel::api::BoolOp;
+        let bounds = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+            points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+                [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+            })
+        };
+        let overlap = |a: [f64; 4], b: [f64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+        // Each opening, and the same grown by a hair: an opening's edge lying on a copper edge can
+        // defeat the boolean, and one 0.2 µm off it does not.
+        let region_of = |points: &[[f64; 2]]| clean_loop(points).map(|outer| Region2 { outer, holes: Vec::new() });
+        let cut: Vec<([Option<Region2>; 2], [f64; 4])> =
+            openings.iter().map(|c| ([region_of(c), region_of(&grow_outline(c, 2e-4))], bounds(&mut c.iter().copied()))).collect();
+        let boolean = |a: &[Region2], b: &[Region2], op: BoolOp| {
+            solidcraft_kernel::planar_regions_boolean_with_history(a, b, op, 1e-6)
+                .map(|out| out.into_iter().map(|r| r.region).collect::<Vec<_>>())
+                .ok()
+        };
+        // An opening inside another (a pad's, in one drawn round the whole pad field) opens nothing
+        // more: it would only copy its copper again.
+        let loops: Vec<Option<Vec<Vec2>>> =
+            cut.iter().map(|(variants, _)| variants.iter().flatten().next().map(|opening| opening.outer.polyline(1e-3).to_vec())).collect();
+        let held = |i: usize| {
+            let (Some(Some(inner)), Some((_, near))) = (loops.get(i), cut.get(i)) else { return false };
+            loops.iter().zip(&cut).enumerate().any(|(j, (outer, (_, b)))| {
+                let contains = b[0] <= near[0] && b[1] <= near[1] && b[2] >= near[2] && b[3] >= near[3];
+                j != i && contains && outer.as_ref().is_some_and(|outer| polylines_meet(outer, inner) == Meeting::Holds)
+            })
+        };
+        let inside: Vec<bool> = (0..cut.len()).map(held).collect();
+        let cut: Vec<_> = cut.into_iter().zip(inside).filter(|(_, inside)| !inside).map(|(opening, _)| opening).collect();
+        let mut failed = 0usize;
+        for piece in &mut self.pieces {
+            let mut covered: Vec<Region2> = Vec::with_capacity(piece.regions.len());
+            let mut ends: Vec<(usize, Loop2)> = Vec::new();
+            for region in &piece.regions {
+                let area = bounds(&mut region.outer.polyline(1e-3).iter().map(|p| [p.x, p.y]));
+                let hole_bounds: Vec<[f64; 4]> = region.holes.iter().map(|h| bounds(&mut h.polyline(1e-3).iter().map(|p| [p.x, p.y]))).collect();
+                let outline = Region2 { outer: region.outer.clone(), holes: Vec::new() };
+                let corners: Vec<Vec2> = region.outer.polyline(1e-3).to_vec();
+                // The openings this copper reaches into (a pour round a pad, clear of its opening,
+                // needs none), and how each lies with it.
+                let met: Vec<(&[Option<Region2>; 2], [f64; 4], Meeting)> = cut
+                    .iter()
+                    .filter(|(_, b)| overlap(area, *b))
+                    .filter_map(|(variants, near)| {
+                        let opening = variants.iter().flatten().next()?;
+                        let meeting = polylines_meet(&corners, &opening.outer.polyline(1e-3));
+                        (meeting != Meeting::Apart).then_some((variants, *near, meeting))
+                    })
+                    .collect();
+                let heights = (piece.z0 + lift[0], piece.z1 + lift[1]);
+                // Copper wholly inside an opening is bare as it is, once, however many of the
+                // openings drawn over each other hold it.
+                if met.iter().any(|(_, _, meeting)| *meeting == Meeting::Within) {
+                    bare.add_region(region, heights.0, heights.1);
+                    continue;
+                }
+                let failed_before = failed;
+                // The openings this copper has edges inside of.
+                let mut edged: Vec<&[Option<Region2>; 2]> = Vec::new();
+                for &(variants, near, meeting) in &met {
+                    let near = &near;
+                    let Some(opening) = variants.iter().flatten().next() else { continue };
+                    // A convex opening clips itself whole.
+                    let convex = clip_by_convex(&opening.outer, &opening.outer).is_some();
+                    let meet = |r: &Region2| {
+                        variants
+                            .iter()
+                            .flatten()
+                            .find_map(|opening| boolean(std::slice::from_ref(r), std::slice::from_ref(opening), BoolOp::Intersect))
+                    };
+                    // The opening's share of the region's outline, less only the region's holes
+                    // near it: a pour has many holes, and meeting it whole each time is slow.
+                    // An opening inside the copper's outline is its share as it is; copper inside
+                    // the opening is its own whole outline.
+                    // Copper that crosses the opening is clipped by it edge by edge (it is convex),
+                    // in as many pieces as it meets it in (a pour's spokes into a pad): a boolean
+                    // with a pour's whole outline for each opening is slow.
+                    let region_of_loop = |outer: Loop2| Region2 { outer, holes: Vec::new() };
+                    let share = match meeting {
+                        Meeting::Holds => Some(vec![opening.clone()]),
+                        _ => clip_by_convex(&region.outer, &opening.outer)
+                            .map(|parts| parts.into_iter().map(region_of_loop).collect())
+                            .or_else(|| meet(&outline)),
+                    };
+                    let inside = share.and_then(|share| {
+                        // Each hole only as far as it reaches into the opening: a pour's hole can be
+                        // large, and the cut's cost is in its size.
+                        let holes: Vec<Region2> = region
+                            .holes
+                            .iter()
+                            .zip(&hole_bounds)
+                            .filter(|(_, b)| overlap(**b, *near))
+                            .flat_map(|(h, _)| {
+                                if h.segs.len() <= LARGE_HOLE || !convex {
+                                    return vec![region_of_loop(h.clone())];
+                                }
+                                // Nothing left of it in a convex opening: it does not reach in.
+                                clip_by_convex(h, &opening.outer).unwrap_or_default().into_iter().map(region_of_loop).collect()
+                            })
+                            .collect();
+                        if holes.is_empty() || share.is_empty() {
+                            return Some(share);
+                        }
+                        // One plain share (the opening, or the copper clipped by it): a hole round
+                        // all of it leaves no bare copper, one inside it is a hole of it as it is,
+                        // and only those whose edges cross it need the boolean.
+                        let [single] = share.as_slice() else { return boolean(&share, &holes, BoolOp::Cut) };
+                        if !single.holes.is_empty() {
+                            return boolean(&share, &holes, BoolOp::Cut);
+                        }
+                        let outline: Vec<Vec2> = single.outer.polyline(1e-3).to_vec();
+                        let mut kept = Region2 { outer: single.outer.clone(), holes: Vec::new() };
+                        let mut crossing = Vec::new();
+                        for hole in holes {
+                            match polylines_meet(&outline, &hole.outer.polyline(1e-3)) {
+                                Meeting::Apart => {}
+                                Meeting::Holds => kept.holes.push(hole.outer),
+                                Meeting::Within => return Some(Vec::new()),
+                                // A hole round all of it but for a shared edge (a pad's pour
+                                // clearance drawn as its mask opening) leaves no bare copper.
+                                Meeting::Cross if covered_by_convex(&outline, &hole.outer, 1e-6) => return Some(Vec::new()),
+                                Meeting::Cross => crossing.push(hole),
+                            }
+                        }
+                        if crossing.is_empty() { Some(vec![kept]) } else { boolean(std::slice::from_ref(&kept), &crossing, BoolOp::Cut) }
+                    });
+                    // Copper the boolean cannot read at all (a trace's outline that touches itself)
+                    // is clipped by a convex opening edge by edge.
+                    let inside = inside.or_else(|| {
+                        let opening = variants.iter().flatten().next()?;
+                        let parts = clip_by_convex(&region.outer, &opening.outer)?;
+                        Some(parts.into_iter().map(region_of_loop).collect())
+                    });
+                    match inside {
+                        Some(inside) => {
+                            let filled = matches!(inside.as_slice(), [only] if only == opening);
+                            if !filled && !inside.is_empty() {
+                                edged.push(variants);
+                            }
+                            inside.iter().for_each(|r| bare.add_region(r, heights.0, heights.1));
+                        }
+                        None => failed += 1,
+                    }
+                }
+                let plain = region.outer.segs.len() <= if region.holes.is_empty() { LARGE_TRACE } else { LARGE_DRILLED } && region.holes.len() <= 2;
+                let left = if edged.is_empty() || !plain || failed > failed_before {
+                    None
+                } else {
+                    edged.iter().try_fold(vec![region.clone()], |left, variants| {
+                        if left.is_empty() {
+                            return Some(left);
+                        }
+                        variants.iter().flatten().find_map(|opening| cut_copper(&left, std::slice::from_ref(opening)))
+                    })
+                };
+                match left {
+                    Some(left) => covered.extend(left),
+                    // A pour takes the openings as holes of its own, over the ones it has: the
+                    // layer's union leaves out what any hole covers, so nothing is cut here.
+                    None => {
+                        let openings = edged.iter().filter_map(|variants| variants.iter().flatten().next());
+                        ends.extend(openings.flat_map(|opening| holes_within(&opening.outer, &region.outer)).map(|hole| (covered.len(), hole)));
+                        covered.push(region.clone());
+                    }
+                }
+            }
+            piece.regions = covered;
+            piece.ends = ends;
+        }
+        failed
     }
 
     /// Append a mesh whose triangle indices start from zero.
@@ -3751,7 +4954,7 @@ impl Plate {
 
     /// A stroke's copper; `round` for a track's round corners and the ends it rounds.
     fn add_track(&mut self, points: &[[f64; 2]], width: f64, closed: bool, round: Option<[bool; 2]>, z0: f64, z1: f64) {
-        if let Some(region) = stroke_region(points, width, closed, round) {
+        if let Some(region) = stroke_region(points, width, closed, round, self.curves) {
             self.add_shape(&region, z0, z1);
         }
     }
@@ -3770,7 +4973,7 @@ impl Plate {
         if !(radius.is_finite() && radius > 1e-9) {
             return;
         }
-        let points = circle_points(center, radius);
+        let points = circle_points(center, radius, self.curves);
         self.add_loop(&points, z0, z1);
     }
 
@@ -3780,8 +4983,23 @@ impl Plate {
             self.add_circle(center, radius, z0, z1);
             return;
         }
-        let Some(region) = via_region(center, radius, hole) else { return };
+        let Some(region) = via_region(center, radius, hole, self.curves) else { return };
         self.add_region(&region, z0, z1);
+    }
+
+    /// The plating on the wall of a via's hole of this radius. Drawn coarser, its inside has the
+    /// corners of its outside, so the plating is as thick all round.
+    fn add_barrel(&mut self, center: [f64; 2], hole: f64, z0: f64, z1: f64) {
+        let inner = hole - PLATING_THICKNESS;
+        if self.curves.error.is_none() || inner <= 1e-6 {
+            self.add_ring(center, hole, inner, z0, z1);
+            return;
+        }
+        let wall = circle_points(center, hole, self.curves);
+        let toward = |p: &[f64; 2]| [center[0] + (p[0] - center[0]) * inner / hole, center[1] + (p[1] - center[1]) * inner / hole];
+        let bore: Vec<[f64; 2]> = wall.iter().map(toward).collect();
+        let (Some(outer), Some(bore)) = (clean_loop(&wall), clean_loop(&bore)) else { return };
+        self.add_region(&Region2 { outer, holes: vec![bore.reversed()] }, z0, z1);
     }
 
     /// A pad's copper: its outline, with the holes its drills make.
@@ -3803,13 +5021,13 @@ impl Plate {
         // Held until the plate is sealed, so every region at one height is united at once.
         match self.pieces.iter_mut().find(|piece| piece.z0.to_bits() == z0.to_bits() && piece.z1.to_bits() == z1.to_bits()) {
             Some(piece) => piece.regions.push(region.clone()),
-            None => self.pieces.push(Piece { z0, z1, regions: vec![region.clone()] }),
+            None => self.pieces.push(Piece { z0, z1, regions: vec![region.clone()], ends: Vec::new() }),
         }
     }
 
     fn add_surface_region(&mut self, region: &Region2, z0: f64, z1: f64) -> bool {
         let Some(front) = self.surface else { return false };
-        let Ok(loops) = region_loops(region) else { return false };
+        let Ok(loops) = region_loops(region, self.curves.chord()) else { return false };
         let Ok((points, mut triangles)) = solidcraft_kernel::tessellate::triangulate_planar(&loops) else { return false };
         if triangles.is_empty() {
             return false;
@@ -3843,7 +5061,7 @@ fn surface_regions(plate: &mut Plate, regions: &[Region2], z0: f64, z1: f64) -> 
 }
 
 /// Whether a point is inside a closed polygon (even-odd rule).
-fn point_in_polygon(point: Vec2, polygon: &[[f64; 2]]) -> bool {
+pub(crate) fn point_in_polygon(point: Vec2, polygon: &[[f64; 2]]) -> bool {
     let mut inside = false;
     for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)).take(polygon.len()) {
         if (a[1] > point.y) != (b[1] > point.y) && point.x < a[0] + (point.y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
@@ -3859,6 +5077,13 @@ fn end_is_clear(end: [f64; 2], half: f64, copper: &[Vec<[f64; 2]>], drills: &[Ve
     let point = Vec2::new(end[0], end[1]);
     let within = |outline: &Vec<[f64; 2]>, reach: f64| {
         if outline.len() < 3 {
+            return false;
+        }
+        // An outline whose box is out of reach is too: a board has thousands, each made a loop.
+        let b = outline.iter().fold([f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY], |b, p| {
+            [b[0].min(p[0]), b[1].max(p[0]), b[2].min(p[1]), b[3].max(p[1])]
+        });
+        if end[0] < b[0] - reach || end[0] > b[1] + reach || end[1] < b[2] - reach || end[1] > b[3] + reach {
             return false;
         }
         let outline = Loop2::polygon(&outline.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
@@ -3881,7 +5106,7 @@ fn via_outlines(board: &KicadBoard) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) 
     let mut back = Vec::new();
     for via in &board.vias {
         let center = [via.at[0], -via.at[1]];
-        let points = circle_points(center, (via.size * 0.5).abs());
+        let points = circle_points(center, (via.size * 0.5).abs(), board.curves);
         if points.len() < 3 {
             continue;
         }
@@ -3909,6 +5134,45 @@ fn bare_drills(drills: &[Vec<[f64; 2]>], copper: &[Vec<[f64; 2]>]) -> Vec<Vec<[f
         .collect()
 }
 
+/// Run a trace's last end on into the pad its centre line stops on, by up to its width, as far as
+/// its end, round, stays inside that pad's copper and clear of every drill: it then ends within
+/// the pad instead of square across its edge. Whether it did (and so ends round).
+fn reach_into_pad(run: &mut [[f64; 2]], width: f64, copper: &[Vec<[f64; 2]>], drills: &[Vec<[f64; 2]>]) -> bool {
+    let n = run.len();
+    let (Some(&a), Some(&b)) = (n.checked_sub(2).and_then(|i| run.get(i)), run.last()) else { return false };
+    let length = (b[0] - a[0]).det_hypot(b[1] - a[1]);
+    if !(length > 1e-9 && width > 0.0) {
+        return false;
+    }
+    let dir = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+    let half = 0.5 * width;
+    let inside = |p: [f64; 2], loops: &[Vec<[f64; 2]>]| loops.iter().any(|l| point_in_polygon(Vec2::new(p[0], p[1]), l));
+    // The pad it stops on holds a point just past its end.
+    let Some(pad) = copper.iter().find(|l| point_in_polygon(Vec2::new(b[0] + dir[0] * 1e-4, b[1] + dir[1] * 1e-4), l)) else { return false };
+    for reach in [width, 0.75 * width, half, 0.25 * width] {
+        let end = [b[0] + dir[0] * reach, b[1] + dir[1] * reach];
+        // Its round end in the pad (its sides' ends, its tip and the points between), none of it
+        // over a hole.
+        let rim: Vec<[f64; 2]> = (0..=8)
+            .map(|k| f64::from(k) * std::f64::consts::PI / 8.0)
+            .map(|t| {
+                let (s, c) = t.det_sin_cos();
+                // From one side (`-perp`) round the tip to the other.
+                [end[0] + half * (dir[1] * c + dir[0] * s), end[1] + half * (-dir[0] * c + dir[1] * s)]
+            })
+            .collect();
+        let in_pad = rim.iter().all(|c| point_in_polygon(Vec2::new(c[0], c[1]), pad));
+        let clear = rim.iter().all(|c| !inside(*c, drills)) && !inside(end, drills);
+        if in_pad && clear {
+            if let Some(last) = run.last_mut() {
+                *last = end;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// How far a trace reaches into a via's ring (mm): the same copper, so it joins the ring instead
 /// of ending on its edge — a trace that stopped exactly on the edge would share a point with it
 /// and the two would have to be separate bodies to stay manifold.
@@ -3930,7 +5194,7 @@ fn drill_outlines(board: &KicadBoard) -> Vec<Vec<[f64; 2]>> {
     let mut out = Vec::new();
     for via in board.vias.iter().filter(|via| via_drill(via).is_some()) {
         let center = [via.at[0], -via.at[1]];
-        let points = circle_points(center, (via.drill * 0.5).abs());
+        let points = circle_points(center, (via.drill * 0.5).abs(), board.curves);
         if points.len() >= 3 {
             out.push(points);
         }
@@ -3938,7 +5202,7 @@ fn drill_outlines(board: &KicadBoard) -> Vec<Vec<[f64; 2]>> {
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in &footprint.pads {
-            let Some(points) = pad_drill_points(pad) else { continue };
+            let Some(points) = pad_drill_points(pad, board.curves) else { continue };
             let moved: Vec<[f64; 2]> = points.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
             if moved.len() >= 3 {
                 out.push(moved);
@@ -4027,7 +5291,7 @@ fn pad_outlines(board: &KicadBoard) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) 
             if !on_front && !on_back {
                 continue;
             }
-            for loop_ in pad_loops(pad) {
+            for loop_ in pad_loops(pad, board.curves) {
                 let moved: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 if moved.len() < 3 {
                     continue;
@@ -4053,13 +5317,24 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
     let half = if width.is_finite() && width > 0.0 { width * 0.5 } else { 0.0 };
     let at = |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
     let mut pieces: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    // Only the outlines near a leg can cut it: a board has thousands.
+    let bounds = |outline: &[[f64; 2]], grow: f64| {
+        outline.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+            [b[0].min(p[0] - grow), b[1].min(p[1] - grow), b[2].max(p[0] + grow), b[3].max(p[1] + grow)]
+        })
+    };
+    let bare_bounds: Vec<[f64; 4]> = bare.iter().map(|o| bounds(o, half + 1e-9)).collect();
+    let copper_bounds: Vec<[f64; 4]> = copper.iter().map(|o| bounds(o, 1e-9)).collect();
     for pair in points.windows(2) {
         let (Some(a), Some(b)) = (pair.first().copied(), pair.get(1).copied()) else { continue };
+        let leg = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+        let near = |o: &[f64; 4]| o[0] <= leg[2] && leg[0] <= o[2] && o[1] <= leg[3] && leg[1] <= o[3];
         let mut spans: Vec<(f64, f64)> = bare
             .iter()
-            .map(|outline| grow_outline(outline, half))
-            .chain(copper.iter().cloned())
-            .filter_map(|outline| inside_span(a, b, &outline))
+            .zip(&bare_bounds)
+            .filter(|(_, o)| near(o))
+            .filter_map(|(outline, _)| inside_span(a, b, &grow_outline(outline, half)))
+            .chain(copper.iter().zip(&copper_bounds).filter(|(_, o)| near(o)).filter_map(|(outline, _)| inside_span(a, b, outline)))
             .collect();
         spans.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut t = 0.0;
@@ -4096,16 +5371,50 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
     runs
 }
 
+/// A whole trace with round ends, less the drilled holes it lies over: in one, or leg by leg where
+/// its outline crosses itself (what it covers twice would count as not covered) or cannot be cut.
+/// `None` when its legs cannot be either.
+fn drilled_trace(points: &[[f64; 2]], width: f64, curves: Curves, drills: &[DrillCut]) -> Option<Vec<Region2>> {
+    let plain = |region: &Region2| region.holes.is_empty() && !polyline_crosses_itself(&region.outer.polyline(PLATE_CHORD));
+    if stroke_region(points, width, false, Some([true, true]), curves).is_some_and(|region| plain(&region))
+        && let Some(trace) = drilled_stroke(points, width, curves, drills)
+    {
+        return Some(trace);
+    }
+    let legs: Option<Vec<Vec<Region2>>> = points
+        .windows(2)
+        .filter(|leg| matches!(leg, [a, b] if distance2(*a, *b) > 1e-9))
+        .map(|leg| drilled_stroke(leg, width, curves, drills))
+        .collect();
+    legs.map(|legs| legs.into_iter().flatten().collect())
+}
+
+/// A stroke with round ends, less the drilled holes it lies over; `None` when they cannot be cut
+/// out of it.
+fn drilled_stroke(points: &[[f64; 2]], width: f64, curves: Curves, drills: &[DrillCut]) -> Option<Vec<Region2>> {
+    let left = cut_by_drills(stroke_region(points, width, false, Some([true, true]), curves)?, &[], drills);
+    let clear = |region: &Region2| {
+        let outline = region.outer.polyline(PLATE_CHORD).to_vec();
+        let area: Aabb2 = outline.iter().copied().collect();
+        drills.iter().all(|drill| {
+            !area.meets(&drill.bounds)
+                || polylines_meet(&outline, &drill.inner) == Meeting::Apart
+                || region.holes.iter().any(|hole| polylines_meet(&hole.polyline(PLATE_CHORD), &drill.inner) == Meeting::Holds)
+        })
+    };
+    left.iter().all(clear).then_some(left)
+}
+
 /// Copper plates: the front and back (tracks, vias, pads and zones), modelled with their thickness
 /// or as a thin film overlaid on the board's surfaces, and, when modelled, one plate for each
 /// inner layer at its own depth inside the board.
 fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings: &mut Vec<String>) -> Vec<(Plate, String, [f32; 3])> {
     let surface = mode == KicadCopper::Overlay;
-    let mut front = Plate { surface: surface.then_some(true), ..Default::default() };
-    let mut back = Plate { surface: surface.then_some(false), ..Default::default() };
+    let mut front = Plate { surface: surface.then_some(true), curves: board.curves, ..Default::default() };
+    let mut back = Plate { surface: surface.then_some(false), curves: board.curves, ..Default::default() };
     // Pads whose mask is open: bare copper, a plate of their own so it can keep its colour.
-    let mut front_pads = Plate { surface: surface.then_some(true), ..Default::default() };
-    let mut back_pads = Plate { surface: surface.then_some(false), ..Default::default() };
+    let mut front_pads = Plate { surface: surface.then_some(true), curves: board.curves, ..Default::default() };
+    let mut back_pads = Plate { surface: surface.then_some(false), curves: board.curves, ..Default::default() };
     // Modelled copper has its real thickness; an overlay is a flat face just off the board's
     // surfaces (below the silkscreen), with no thickness to stitch or validate.
     let (top, bottom, under, under_top) = if mode == KicadCopper::Overlay {
@@ -4120,17 +5429,28 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let mut inner: BTreeMap<u32, Plate> = BTreeMap::new();
     // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
     // rings only along a circle, which one body cannot do and stay manifold.
-    let mut barrels = Plate::default();
+    let mut barrels = Plate { curves: board.curves, ..Default::default() };
     let inner_skipped = std::cell::Cell::new(false);
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
+    let inner_foil: HashMap<u32, f64> = board.inner_foils.iter().copied().collect();
     let heights = |layer: CopperLayer| -> (f64, f64) {
         match layer {
             CopperLayer::Front => (top, bottom),
             CopperLayer::Back => (under, under_top),
             CopperLayer::Inner(n) => {
-                let half = COPPER_THICKNESS / 2.0;
-                let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
-                let centre = centre.min(thickness - half).max(half);
+                // Its own foil, so a thin layer just under a face stays under it.
+                let foil = inner_foil.get(&n).copied().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(COPPER_THICKNESS).min(COPPER_THICKNESS * 4.0);
+                let half = (foil / 2.0).min(thickness / 2.0);
+                let depth = inner_depth.get(&n).copied().unwrap_or(0.5);
+                let centre = thickness * (1.0 - depth);
+                // A layer of a rigid-flex board's rigid parts lies outside the flex, wholly.
+                let centre = if depth > 1.0 {
+                    centre.min(-half)
+                } else if depth < 0.0 {
+                    centre.max(thickness + half)
+                } else {
+                    centre.min(thickness - half).max(half)
+                };
                 (centre - half, centre + half)
             }
         }
@@ -4179,12 +5499,23 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         HashMap::new()
     };
     let no_cut: (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) = (Vec::new(), Vec::new());
+    let coarse = board.curves.error.is_some() && mode == KicadCopper::Mesh;
+    let cuts = if coarse { drill_cuts(&drills, board.curves) } else { Vec::new() };
     for (layer, width, points) in track_polylines(&board.tracks) {
         if !wanted(layer) {
             continue;
         }
         let (z0, z1) = heights(layer);
         let plate = plate_of(layer, &mut front, &mut back, &mut inner);
+        // Drawn as the source has it, over the copper it runs into and round at its ends, less the
+        // holes: stopped at a via's ring, its square end would leave notches beside it.
+        if coarse
+            && board.traces_into_pads
+            && let Some(trace) = drilled_trace(&points, width, board.curves, &cuts)
+        {
+            trace.iter().for_each(|region| add(plate, &|p| p.add_shape(region, z0, z1)));
+            continue;
+        }
         let (copper, bare) = match layer {
             CopperLayer::Front => (&cut_front, &bare_front),
             CopperLayer::Back => (&cut_back, &bare_back),
@@ -4202,9 +5533,27 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             let own_end = |end: Option<&[f64; 2]>, of_points: Option<&[f64; 2]>| {
                 end.is_some_and(|end| end_is_clear(*end, half, copper, &drills)) && end == of_points
             };
-            let caps = [own_end(run.first(), points.first()), own_end(run.last(), points.last())];
+            let mut caps = [own_end(run.first(), points.first()), own_end(run.last(), points.last())];
+
+            // An end a pad cut runs on into the pad's copper and ends round there, as the source
+            // draws it: stopped square on the pad's edge, its corners would stand off a rounded or
+            // slanted edge.
+            let mut run = run;
+            if !caps[0] && board.traces_into_pads {
+                run.reverse();
+                caps[0] = reach_into_pad(&mut run, width, copper, &drills);
+                run.reverse();
+            }
+            if !caps[1] && board.traces_into_pads {
+                caps[1] = reach_into_pad(&mut run, width, copper, &drills);
+            }
             add(plate, &|p| p.add_track(&run, width, false, Some(caps), z0, z1));
         }
+    }
+    // A trace is cut where its centre line meets a hole: the side of one passing by can still lie
+    // over it. Only the traces are here yet; the rest is built with its holes.
+    for plate in [&mut front, &mut back].into_iter().chain(inner.values_mut()).filter(|_| coarse) {
+        plate.cut_drills(&cuts);
     }
     for via in &board.vias {
         let center = [via.at[0], -via.at[1]];
@@ -4215,7 +5564,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         let [on_front, on_back] = via.faces();
         // Modelled copper through a hole also lines it, from one face of the board to the other.
         if mode == KicadCopper::Mesh && hole > 0.0 {
-            add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness));
+            // On a coarse board it runs on to the outside of the copper, as plating does: its ends
+            // are then not level with the board's faces, whose roughly drawn holes stand in it.
+            let ends = if board.curves.error.is_some() { (under, bottom) } else { (0.0, thickness) };
+            add(&mut barrels, &|p| p.add_barrel(center, hole, ends.0, ends.1));
         }
         if on_front {
             let (plate, z1) = if via.tented[0] { (&mut front, bottom) } else { (&mut front_pads, bottom + PAD_PROUD) };
@@ -4239,7 +5591,11 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             continue;
         }
         let Some(layer) = copper_layer(&zone.layer).filter(|layer| wanted(*layer)) else { continue };
-        let regions = regions_from_loops(contours, Some(&board.drills));
+        let whole = if coarse { regions_from_loops(contours.clone(), None) } else { Vec::new() };
+        let mut regions = regions_from_loops(contours, Some(&board.drills));
+        if coarse {
+            regions = regions.into_iter().flat_map(|region| cut_by_drills(region, &whole, &cuts)).collect();
+        }
         let (z0, z1) = heights(layer);
         let plate = plate_of(layer, &mut front, &mut back, &mut inner);
         if surface {
@@ -4264,25 +5620,36 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             if !on_front && !on_back && on_inner.is_empty() {
                 continue;
             }
-            let loops = pad_loops(pad);
+            let loops = pad_loops(pad, board.curves);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
+                // A pad a drill beside it reaches into, as the parts left of it.
+                let cut = clean_loop(&points).filter(|_| coarse).map(|outer| {
+                    let whole = Region2 { outer, holes: Vec::new() };
+                    let pad = Region2 { outer: whole.outer.clone(), holes: holes.clone() };
+                    let left = cut_by_drills(pad.clone(), std::slice::from_ref(&whole), &cuts);
+                    (left != [pad]).then_some(left)
+                });
+                let add_copper = |p: &mut Plate, z0: f64, z1: f64| match &cut {
+                    Some(Some(left)) => left.iter().for_each(|region| p.add_region(region, z0, z1)),
+                    _ => p.add_pad(&points, &holes, z0, z1),
+                };
                 if on_front {
                     let exposed = mask_open(pad, "F.Mask");
                     let plate = if exposed { &mut front_pads } else { &mut front };
                     let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    add(plate, &|p| add_copper(p, z0, z1));
                 }
                 if on_back {
                     let exposed = mask_open(pad, "B.Mask");
                     let plate = if exposed { &mut back_pads } else { &mut back };
                     let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    add(plate, &|p| add_copper(p, z0, z1));
                 }
                 for n in &on_inner {
                     let (z0, z1) = heights(CopperLayer::Inner(*n));
-                    add(inner.entry(*n).or_default(), &|p| p.add_pad(&points, &holes, z0, z1));
+                    add(plate_of(CopperLayer::Inner(*n), &mut front, &mut back, &mut inner), &|p| add_copper(p, z0, z1));
                 }
             }
         }
@@ -4336,7 +5703,21 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     if too_many {
         warnings.push("additional copper items were skipped".into());
     }
-    let masked = masked_copper_color(board.color);
+    // With the mask a layer of its own over it, covered copper keeps the foil's colour, and the
+    // copper inside the mask's openings (a trace's or a pour's neck into its pad) is bare like
+    // the pad it runs into.
+    let mask_layer = board.mask.as_ref().filter(|_| mode == KicadCopper::Mesh);
+    if let Some(mask) = mask_layer {
+        for (side, (plate, pads)) in [(&mut front, &mut front_pads), (&mut back, &mut back_pads)].into_iter().enumerate() {
+            let mut openings = mask.openings.get(side).cloned().unwrap_or_default();
+            openings.extend(exposed_pad_outlines(board, side == 0));
+            let lift = if side == 0 { [0.0, PAD_PROUD] } else { [-PAD_PROUD, 0.0] };
+            if plate.bare_in(&openings, pads, lift) > 0 {
+                warnings.push("some copper in the solder mask's openings stays covered: its outline could not be read".into());
+            }
+        }
+    }
+    let masked = if mask_layer.is_some() { COPPER_COLOR } else { masked_copper_color(board.color) };
     let mut out: Vec<(Plate, String, [f32; 3])> = Vec::new();
     if !front.is_empty() {
         out.push((front, "Copper F.Cu".to_string(), masked));
@@ -4374,7 +5755,7 @@ fn plate_of<'a>(layer: CopperLayer, front: &'a mut Plate, back: &'a mut Plate, i
     match layer {
         CopperLayer::Front => front,
         CopperLayer::Back => back,
-        CopperLayer::Inner(n) => inner.entry(n).or_default(),
+        CopperLayer::Inner(n) => inner.entry(n).or_insert_with(|| Plate { curves: front.curves, ..Default::default() }),
     }
 }
 
@@ -4390,7 +5771,7 @@ fn inner_pad_outlines(board: &KicadBoard, n: u32) -> Vec<Vec<[f64; 2]>> {
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in footprint.pads.iter().filter(|pad| pad_on_inner(pad, n)) {
-            for loop_ in pad_loops(pad) {
+            for loop_ in pad_loops(pad, board.curves) {
                 let moved: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
                 if moved.len() >= 3 {
                     outlines.push(moved);
@@ -4410,6 +5791,151 @@ const PAD_PROUD: f64 = 0.005;
 /// (ENIG/HASL-gold) surface, not the copper foil's colour.
 const PAD_COLOR: [f32; 3] = [0.84, 0.69, 0.24];
 
+/// Each part with no model, from its outline bodies: a component (named after its footprint)
+/// holding one body per outline in that outline's colour, and an occurrence named after the part,
+/// placed at the middle of its outlines on its side's face as a model part is, so it moves with
+/// the board under it. Parts whose outlines are the same once turned back by their rotation (a
+/// board's many 0402 capacitors) share one component, each its own occurrence.
+fn build_part_bodies(
+    board: &KicadBoard,
+    thickness: f64,
+    meshes: &mut Vec<solidcraft_doc::MeshData>,
+    plan: &mut crate::MeshPlan,
+    warnings: &mut Vec<String>,
+) {
+    let frame = board_to_world();
+    // The parts in the order they first appear, each with its bodies.
+    let mut parts: Vec<(&str, Vec<&KicadBody>)> = Vec::new();
+    for body in &board.bodies {
+        let reference = body.reference.trim();
+        match parts.iter_mut().find(|(r, _)| !reference.is_empty() && *r == reference) {
+            Some((_, bodies)) => bodies.push(body),
+            None => parts.push((reference, vec![body])),
+        }
+    }
+    let mut failed = 0usize;
+    // Each component built so far, by its footprint and its outlines in its own frame (to 1 µm).
+    let mut shared: HashMap<(String, Vec<PartKey>), usize> = HashMap::new();
+    for (reference, bodies) in parts {
+        let Some(first) = bodies.first() else { continue };
+        let back = first.back;
+        // Each outline in the world, with its heights from the board's face.
+        let mut shapes: Vec<(Vec<[f64; 2]>, f64, f64, [f32; 3])> = Vec::new();
+        for body in &bodies {
+            let points: Vec<[f64; 2]> = body.outline.iter().map(|p| apply2(&frame, p[0], p[1])).collect();
+            let (low, high) = (body.standoff.max(0.0), body.height);
+            if high.is_finite() && high > low && points.len() >= 3 {
+                shapes.push((points, low, high, body.color.unwrap_or(PART_COLOR)));
+            }
+        }
+        let count = shapes.iter().map(|(p, ..)| p.len()).sum::<usize>().max(1) as f64;
+        let (cx, cy) = shapes.iter().flat_map(|(p, ..)| p.iter()).fold((0.0, 0.0), |(x, y), p| (x + p[0] / count, y + p[1] / count));
+        if shapes.is_empty() {
+            continue;
+        }
+        // In the part's own frame: its middle at the origin, turned back by its rotation, the
+        // board's face at z = 0 and the part above it (turned over for the back by its
+        // placement). Each outline is a body of its own, in its own colour (a chip's ends and its
+        // ceramic).
+        let angle = if first.turn.is_finite() { first.turn.to_radians() } else { 0.0 };
+        let (sin, cos) = (-angle).det_sin_cos();
+        let locals: Vec<Vec<[f64; 2]>> = shapes
+            .iter()
+            .map(|(points, ..)| {
+                points
+                    .iter()
+                    .map(|p| {
+                        let (x, y) = (p[0] - cx, if back { -(p[1] - cy) } else { p[1] - cy });
+                        [x * cos - y * sin, x * sin + y * cos]
+                    })
+                    .collect()
+            })
+            .collect();
+        let name = if reference.is_empty() { "Part".to_string() } else { reference.to_string() };
+        let component = if first.part.trim().is_empty() { name.clone() } else { first.part.trim().to_string() };
+        let micron = |v: f64| (v * 1000.0).round() as i64;
+        let key: Vec<PartKey> = shapes
+            .iter()
+            .zip(&locals)
+            .map(|((_, low, high, color), local)| PartKey {
+                points: local.iter().map(|p| [micron(p[0]), micron(p[1])]).collect(),
+                heights: [micron(*low), micron(*high)],
+                color: color.map(f32::to_bits),
+            })
+            .collect();
+        // On the front, the board's top face; on the back, turned over under its bottom face.
+        let z = if back { 0.0 } else { thickness };
+        let turn = if back { std::f64::consts::PI } else { 0.0 };
+        let transform = solidcraft_doc::mat_mul(
+            &solidcraft_doc::rigid(Vec3::new(cx, cy, z), Vec3::ZERO, Vec3::X, turn),
+            &solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle),
+        );
+        let place_name = (!reference.is_empty()).then(|| name.clone());
+        let key = (component, key);
+        if let Some(&slot) = shared.get(&key) {
+            plan.places.push(crate::PlanPlace { slot, parent: None, transform, name: place_name });
+            continue;
+        }
+        let mut built: Vec<(Vec<Vec3>, Vec<[u32; 3]>, [f32; 3])> = Vec::new();
+        for ((_, low, high, color), local) in shapes.iter().zip(&locals) {
+            let mut plate = Plate { curves: board.curves, ..Default::default() };
+            plate.add_loop(local, *low, *high);
+            for (positions, triangles) in plate.into_meshes() {
+                if triangles.is_empty() || solidcraft_kernel::mesh_body(&positions, &triangles).is_err() {
+                    failed += 1;
+                    continue;
+                }
+                built.push((positions, triangles, *color));
+            }
+        }
+        if built.is_empty() {
+            continue;
+        }
+        let slot = plan.slots.len();
+        plan.slots.push(key.0.clone());
+        for (positions, triangles, color) in built {
+            meshes.push(mesh_data(key.0.clone(), positions, triangles, Some(color)));
+            plan.bodies.push(Some(slot));
+        }
+        shared.insert(key, slot);
+        plan.places.push(crate::PlanPlace { slot, parent: None, transform, name: place_name });
+    }
+    if failed > 0 {
+        warnings.push(format!("{failed} parts' outline bodies could not be built"));
+    }
+}
+
+/// The component a board's parts are listed in.
+const PARTS_GROUP: &str = "Components";
+
+/// `plan` with its parts in one component, placed where the board is, so no part moves. Not by
+/// what they are: designator letters mean different parts from one company to the next.
+fn grouped_parts(plan: crate::MeshPlan) -> crate::MeshPlan {
+    // Parts that already sit in one another keep their own tree.
+    if plan.places.is_empty() || plan.places.iter().any(|p| p.parent.is_some()) {
+        return plan;
+    }
+    // Components are numbered by their first placement, so the group comes before its parts.
+    let slots = std::iter::once(PARTS_GROUP.to_string()).chain(plan.slots).collect();
+    let group = crate::PlanPlace { slot: 0, parent: None, transform: solidcraft_doc::IDENTITY, name: None };
+    let parts = plan.places.into_iter().map(|part| crate::PlanPlace { slot: part.slot + 1, parent: Some(0), ..part });
+    let places = std::iter::once(group).chain(parts).collect();
+    let bodies = plan.bodies.into_iter().map(|body| body.map(|slot| slot + 1)).collect();
+    crate::MeshPlan { slots, places, bodies }
+}
+
+/// One outline of a part with no model, as parts are compared to share a component: its points in
+/// the part's own frame and its heights (µm), and its colour.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PartKey {
+    points: Vec<[i64; 2]>,
+    heights: [i64; 2],
+    color: [u32; 3],
+}
+
+/// A part body's colour when its source gives none: a dark package.
+const PART_COLOR: [f32; 3] = [0.20, 0.20, 0.22];
+
 /// The copper foil's own colour, seen through the solder mask.
 const COPPER_COLOR: [f32; 3] = [0.72, 0.45, 0.20];
 
@@ -4423,15 +5949,32 @@ fn masked_copper_color(board_color: [f32; 3]) -> [f32; 3] {
 
 /// Is this side's solder mask opened over `pad` (its copper is bare metal)?
 fn mask_open(pad: &KicadPad, layer: &str) -> bool {
-    pad.layers.iter().any(|l| l == layer || l == "*.Mask")
+    pad.layers.iter().any(|l| l == layer || l == "*.Mask") && !mask_closed(pad)
 }
 
-/// Front and back silkscreen plates.
-fn silkscreen_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<String>) -> Vec<(Plate, &'static str)> {
-    let mut front = Plate::default();
-    let mut back = Plate::default();
-    let (top, top_end) = (thickness + 0.001, thickness + 0.001 + SILK_THICKNESS);
-    let (bottom, bottom_end) = (-0.001 - SILK_THICKNESS, -0.001);
+/// Does the pad's mask margin close its opening? A margin that takes in half the pad's width or
+/// more leaves none: Altium covers a pad whole with one of -2.54 m.
+fn mask_closed(pad: &KicadPad) -> bool {
+    let width = if pad.custom.is_empty() {
+        pad.size[0].min(pad.size[1])
+    } else {
+        let extent = |axis: usize| {
+            let (low, high) =
+                pad.custom.iter().flatten().filter_map(|p| p.get(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+            high - low
+        };
+        extent(0).min(extent(1))
+    };
+    pad.mask_margin < 0.0 && width + 2.0 * pad.mask_margin <= 0.0
+}
+
+/// Front and back silkscreen plates, `lift` (mm) off the board's faces: the modelled copper's
+/// thickness, so the ink is not buried in the foil.
+fn silkscreen_meshes(board: &KicadBoard, thickness: f64, lift: f64, warnings: &mut Vec<String>) -> Vec<(Plate, &'static str)> {
+    let mut front = Plate { curves: board.curves, ..Default::default() };
+    let mut back = Plate { curves: board.curves, ..Default::default() };
+    let (top, top_end) = (thickness + lift + 0.001, thickness + lift + 0.001 + SILK_THICKNESS);
+    let (bottom, bottom_end) = (-lift - 0.001 - SILK_THICKNESS, -lift - 0.001);
     let mut items = 0usize;
     let mut too_many = false;
     let mut add = |plate: &mut Plate, f: &dyn Fn(&mut Plate)| {
@@ -4451,7 +5994,7 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Stri
             add(plate, &|p| p.add_loop(&points, z0, z1));
         } else {
             let width = if stroke.width > 0.0 { stroke.width } else { 0.15 };
-            add(plate, &|p| p.add_track(&points, width, stroke.closed, None, z0, z1));
+            add(plate, &|p| p.add_track(&points, width, stroke.closed, board.round_silk.then_some([true, true]), z0, z1));
         }
     };
     for graphic in &board.graphics {
@@ -4512,7 +6055,23 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Stri
 }
 
 /// The outline(s) of a pad, in its footprint frame.
-fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
+fn pad_loops(pad: &KicadPad, curves: Curves) -> Vec<Vec<[f64; 2]>> {
+    if !pad.custom.is_empty() {
+        return pad
+            .custom
+            .iter()
+            .filter(|outline| outline.len() >= 3)
+            .map(|outline| {
+                outline
+                    .iter()
+                    .map(|p| {
+                        let [x, y] = turn_in_pad(pad, p[0], p[1]);
+                        [x + pad.at[0], y + pad.at[1]]
+                    })
+                    .collect()
+            })
+            .collect();
+    }
     let sx = pad.size[0].abs();
     let sy = pad.size[1].abs();
     if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
@@ -4522,7 +6081,7 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
     let mut points: Vec<[f64; 2]> = match shape.as_str() {
         "circle" => {
             let r = sx * 0.5;
-            let n = ((std::f64::consts::TAU * r / CURVE_TOLERANCE).ceil() as usize).clamp(8, 128);
+            let n = curves.circle_steps(r, ((std::f64::consts::TAU * r / CURVE_TOLERANCE).ceil() as usize).clamp(8, 128));
             (0..n)
                 .map(|i| {
                     let a = std::f64::consts::TAU * i as f64 / n as f64;
@@ -4530,8 +6089,8 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
                 })
                 .collect()
         }
-        "oval" => oval_points(sx, sy),
-        "roundrect" => rounded_rect_points(sx, sy, (pad.roundrect_ratio.clamp(0.0, 0.5)) * sx.min(sy)),
+        "oval" => oval_points(sx, sy, curves),
+        "roundrect" => rounded_rect_points(sx, sy, (pad.roundrect_ratio.clamp(0.0, 0.5)) * sx.min(sy), curves),
         _ => vec![[-sx * 0.5, -sy * 0.5], [sx * 0.5, -sy * 0.5], [sx * 0.5, sy * 0.5], [-sx * 0.5, sy * 0.5]],
     };
     for p in &mut points {
@@ -4556,18 +6115,22 @@ fn pad_axis(pad: &KicadPad) -> [f64; 2] {
 }
 
 /// A via's copper in the board frame: a disc, or a ring when the via is drilled.
-fn via_region(center: [f64; 2], radius: f64, hole: f64) -> Option<Region2> {
+fn via_region(center: [f64; 2], radius: f64, hole: f64, curves: Curves) -> Option<Region2> {
     if !(center.iter().all(|coordinate| coordinate.is_finite()) && radius.is_finite() && radius > 1e-9) {
         return None;
     }
-    let center = Vec2::new(center[0], center[1]);
-    let outer = Loop2::circle(center, radius);
-    let holes = if hole.is_finite() && hole > 1e-9 && hole < radius { vec![Loop2::circle(center, hole).reversed()] } else { Vec::new() };
+    // Drawn coarser, it takes the same points a trace into it is trimmed to.
+    let circle = |radius: f64| match curves.error {
+        Some(_) => clean_loop(&circle_points(center, radius, curves)),
+        None => Some(Loop2::circle(Vec2::new(center[0], center[1]), radius)),
+    };
+    let outer = circle(radius)?;
+    let holes = if hole.is_finite() && hole > 1e-9 && hole < radius { vec![circle(hole)?.reversed()] } else { Vec::new() };
     Some(Region2 { outer, holes })
 }
 
 /// The outline of a pad's drill in the footprint frame (a circle, or a slot for an oblong drill).
-fn pad_drill_points(pad: &KicadPad) -> Option<Vec<[f64; 2]>> {
+fn pad_drill_points(pad: &KicadPad, curves: Curves) -> Option<Vec<[f64; 2]>> {
     let drill = pad.drill?;
     let size = [drill[0].abs(), drill[1].abs()];
     if !(size[0].is_finite() && size[1].is_finite()) || size[0].min(size[1]) <= 1e-6 || size[0].max(size[1]) > MAX_NUMBER {
@@ -4581,7 +6144,7 @@ fn pad_drill_points(pad: &KicadPad) -> Option<Vec<[f64; 2]>> {
     } else {
         slot_loop(center, size[0], size[1], uy.det_atan2(ux))
     };
-    Some(hole.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect())
+    Some(hole.polyline(curves.chord()).to_vec().into_iter().map(|p| [p.x, p.y]).collect())
 }
 
 /// The holes a pad's copper opens up for: every drill of the board whose centre the pad covers.
@@ -4624,10 +6187,10 @@ fn pad_holes(outer: &Loop2, points: &[[f64; 2]], drills: &[KicadDrill]) -> Vec<L
     widest.into_values().map(|(_, hole)| hole.reversed()).collect()
 }
 
-fn oval_points(sx: f64, sy: f64) -> Vec<[f64; 2]> {
-    let n = 16;
+fn oval_points(sx: f64, sy: f64, curves: Curves) -> Vec<[f64; 2]> {
     let (long, short, vertical) = if sx >= sy { (sx, sy, false) } else { (sy, sx, true) };
     let r = short * 0.5;
+    let n = curves.steps(r, std::f64::consts::PI, 16).max(4);
     let half = (long * 0.5 - r).max(0.0);
     let mut points = Vec::new();
     for i in 0..=n {
@@ -4643,12 +6206,12 @@ fn oval_points(sx: f64, sy: f64) -> Vec<[f64; 2]> {
     points
 }
 
-fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
+fn rounded_rect_points(sx: f64, sy: f64, radius: f64, curves: Curves) -> Vec<[f64; 2]> {
     let r = radius.clamp(0.0, sx.min(sy) * 0.5);
     if r <= 1e-9 {
         return vec![[-sx * 0.5, -sy * 0.5], [sx * 0.5, -sy * 0.5], [sx * 0.5, sy * 0.5], [-sx * 0.5, sy * 0.5]];
     }
-    let n = 6;
+    let n = curves.steps(r, std::f64::consts::FRAC_PI_2, 6).max(2);
     let mut points = Vec::new();
     for (cx, cy, start) in [
         (sx * 0.5 - r, -sy * 0.5 + r, -std::f64::consts::FRAC_PI_2),
@@ -4867,7 +6430,7 @@ fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
         .and_then(|n| n.first().copied())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.5)
         .unwrap_or(0.0);
-    Ok(KicadPad { at: [x, y, angle], size: [sx, sy], kind, shape, layers, drill, offset, roundrect_ratio })
+    Ok(KicadPad { at: [x, y, angle], size: [sx, sy], kind, shape, layers, drill, offset, roundrect_ratio, custom: Vec::new(), mask_margin: 0.0 })
 }
 
 fn numeric_atoms(expr: &Expr<'_>) -> Option<Vec<f64>> {

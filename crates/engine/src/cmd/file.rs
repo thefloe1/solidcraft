@@ -2002,6 +2002,39 @@ fn add_kicad_with(
     Ok(out)
 }
 
+/// An Altium Designer board (`.PcbDoc`) as a new component: built by the board pipeline the
+/// KiCad import uses, with the same options. Its STEP models are the ones embedded in the board.
+/// Not linked to its file yet: Update Links does not read it again.
+pub(super) fn add_altium(s: &mut Session, path: &str, name: Option<&str>, options: &solidcraft_io::KicadOptions) -> Result<Value> {
+    let bytes = solidcraft_io::vfs::read(path, solidcraft_io::MAX_ALTIUM_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let imported = solidcraft_io::read_altium(&bytes, path, options).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let feature = imported.feature;
+    let feature_name = name.filter(|n| !n.trim().is_empty()).unwrap_or(&feature.name).to_string();
+    let component_name = import::component_name(path, name);
+    let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
+    let (id, placed) = import::add_in_component(s, feature.kind, &feature_name, feature.body_names, &[], &[], &[], &component_name, tree, false)?;
+    if let Some(corner) = imported.corner {
+        at_origin(s, &placed, corner);
+    }
+    let mut features = vec![id];
+    if let Some(step) = imported.board_step {
+        features.push(import::add_step_in_component(s, placed.component, "board.step", step, &feature_name)?);
+    }
+    let bodies: Vec<String> = features.iter().flat_map(|feature| created_bodies(s, *feature)).collect();
+    let mut out = json!({"path": path, "board_path": path, "feature": id, "name": feature_name, "bodies": bodies, "created_bodies": bodies, "warnings": feature.warnings});
+    out["component"] = json!(placed.component);
+    out["component_name"] = json!(placed.name);
+    out["occurrence"] = json!(placed.occurrence);
+    if placed.components > 0 {
+        out["subcomponents"] = json!(placed.components);
+        out["rigid_members"] = json!(placed.rigid_group.map_or(0, |(_, members)| members));
+    }
+    if features.len() > 1 {
+        out["board_solid"] = json!(true);
+    }
+    Ok(out)
+}
+
 /// What Update Links took from a changed KiCad board.
 pub(super) struct KicadReplaced {
     /// The digest of the board file that was read.
@@ -2533,7 +2566,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         }));
     }
-    if solidcraft_io::is_step_path(path) || solidcraft_io::is_mesh_path(path) || solidcraft_io::is_kicad_path(path) {
+    if solidcraft_io::is_step_path(path)
+        || solidcraft_io::is_mesh_path(path)
+        || solidcraft_io::is_kicad_path(path)
+        || solidcraft_io::is_altium_path(path)
+    {
         // Split a STEP assembly to linked `.sc` files, then open the top assembly as a design.
         if split_step::is_step_file(path) {
             let mut options = step_options(p, "doc.open")?;
@@ -2557,7 +2594,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, r) = if solidcraft_io::is_kicad_path(path) {
+        let (mut fresh, r) = if solidcraft_io::is_altium_path(path) {
+            // An Altium board is read into a fresh design, as a KiCad board is (not linked yet).
+            let mut fresh = Session::new(Document::new(&stem));
+            fresh.set_validation(s.validation());
+            let r = add_altium(&mut fresh, path, None, &kicad_options(p, "doc.open")?)?;
+            (fresh, r)
+        } else if solidcraft_io::is_kicad_path(path) {
             // KiCad is read into a fresh design here, as a mesh file is.
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
@@ -2895,6 +2938,7 @@ fn reads_natively(path: &str) -> bool {
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     super::drawing_import_command(path).is_some()
         || solidcraft_io::is_kicad_path(path)
+        || solidcraft_io::is_altium_path(path)
         || solidcraft_io::formats::open_extensions(true).iter().any(|e| e.eq_ignore_ascii_case(&extension))
         || extension == "json"
         || solidcraft_io::is_design_ext(&extension)
@@ -7225,7 +7269,9 @@ Shape { geometry Box { size 2 2 2 } }",
             .flat_map(|i| i.options.iter().map(|o| o.param))
             .collect();
         let mut schema: Vec<&str> = crate::schema::file::KICAD_OPEN_OPTIONS.to_vec();
+        // KiCad and Altium boards share the options (Altium's are a subset).
         table.sort_unstable();
+        table.dedup();
         schema.sort_unstable();
         assert_eq!(schema, table);
         let properties = crate::schema::file::kicad_open_properties();
