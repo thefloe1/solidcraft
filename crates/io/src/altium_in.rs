@@ -84,6 +84,23 @@ pub fn read_altium(bytes: &[u8], file: &str, options: &KicadOptions) -> Result<K
     kicad_in::build_board(board, file, options, load)
 }
 
+/// Does the pad's mask margin close its opening? A margin that takes in half the pad's width or
+/// more leaves none: Altium covers a pad whole with one of -2.54 m.
+fn mask_closed(pad: &KicadPad) -> bool {
+    let width = if pad.custom.is_empty() {
+        pad.size[0].min(pad.size[1])
+    } else {
+        let extent = |axis: usize| {
+            let (low, high) =
+                pad.custom.iter().flatten().filter_map(|p| p.get(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+            high - low
+        };
+        extent(0).min(extent(1))
+    };
+    let margin = pad.solder_mask_margin.unwrap_or(0.0);
+    margin < 0.0 && width + 2.0 * margin <= 0.0
+}
+
 /// The board and its embedded models' STEP text (by the index its model paths name).
 pub fn parse_altium_board(bytes: &[u8], file: &str, options: &KicadOptions) -> Result<(KicadBoard, Vec<Vec<u8>>)> {
     if bytes.len() > MAX_ALTIUM_BYTES {
@@ -124,12 +141,12 @@ pub fn parse_altium_board(bytes: &[u8], file: &str, options: &KicadOptions) -> R
         })
         .collect();
     // Each inner layer's foil, so a thin one stays inside the laminate round it.
-    let inner_foils: Vec<(u32, f64)> = stack
+    let copper_thicknesses: Vec<(String, f64)> = stack
         .iter()
         .filter_map(|l| {
-            let n: u32 = names.get(l)?.strip_prefix("In")?.strip_suffix(".Cu")?.parse().ok()?;
+            let name = names.get(l).filter(|n| n.starts_with("In"))?;
             let foil = unit_mm(board_props.get(&format!("LAYER{l}COPTHICK")));
-            (foil.is_finite() && foil > 0.0).then_some((n, foil))
+            kicad_in::COPPER_THICKNESS_RANGE.contains(&foil).then(|| (name.clone(), foil))
         })
         .collect();
 
@@ -148,7 +165,12 @@ pub fn parse_altium_board(bytes: &[u8], file: &str, options: &KicadOptions) -> R
         drills: Vec::new(),
         embedded_files: Vec::new(),
         inner_layers,
-        inner_foils,
+        // Each pad and via has its own margin, and the mask is a layer of its own (`mask`).
+        mask_margin: 0.0,
+        mask_thickness: [kicad_in::MASK_DEPTH_DEFAULT; 2],
+        mask_min_width: false,
+        copper_thicknesses,
+        copper_finish: None,
         // Altium draws every line with round ends.
         round_silk: true,
         // ...and its tracks too, into the pads they end on.
@@ -427,7 +449,7 @@ pub fn parse_altium_board(bytes: &[u8], file: &str, options: &KicadOptions) -> R
         if !(sx > 0.0 && sy > 0.0) && custom.is_empty() {
             continue;
         }
-        pads.push(KicadPad {
+        let mut pad = KicadPad {
             at,
             size: [sx.max(1e-3), sy.max(1e-3)],
             kind: kind.into(),
@@ -438,8 +460,12 @@ pub fn parse_altium_board(bytes: &[u8], file: &str, options: &KicadOptions) -> R
             roundrect_ratio: ratio,
             custom,
             // The solder mask's expansion, its rule's or its own.
-            mask_margin: i32_at(g, 90).map_or(0.0, mm),
-        });
+            solder_mask_margin: Some(i32_at(g, 90).map_or(0.0, mm)),
+        };
+        if mask_closed(&pad) {
+            pad.layers.retain(|layer| !layer.ends_with(".Mask"));
+        }
+        pads.push(pad);
     }
     // A custom shape whose pad was not found stays copper.
     for (_, (region_layer, outline)) in custom_shapes {
@@ -1534,6 +1560,27 @@ mod tests {
 
     /// Altium's footprint wizard colours every chip alike: the middle is told apart by what the part
     /// is (its designator, then its footprint), and a colour someone chose is kept.
+    /// A pad whose mask margin takes in all of it (Altium's covered pads: -2.54 m) has no opening,
+    /// a custom shape's outline included; a small negative margin still opens.
+    #[test]
+    fn a_pad_covered_by_its_mask_margin_has_no_opening() {
+        let source = "(kicad_pcb (footprint \"R\" (at 10 5) (pad \"1\" smd rect (at 0 0) (size 1 0.5) (layers \"F.Cu\" \"F.Mask\"))))";
+        let board = kicad_in::parse_kicad_board(source.as_bytes(), "mask.kicad_pcb").unwrap();
+        let pad = board.footprints[0].pads[0].clone();
+        let custom = vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]]];
+        for (margin, custom, closed) in [
+            (-2539.97, Vec::new(), true),
+            (-2539.97, custom.clone(), true),
+            (-0.25, Vec::new(), true),
+            (-0.05, Vec::new(), false),
+            (-0.05, custom, false),
+            (0.0, Vec::new(), false),
+        ] {
+            let pad = KicadPad { solder_mask_margin: Some(margin), custom, ..pad.clone() };
+            assert_eq!(mask_closed(&pad), closed, "{margin} {:?}", pad.custom);
+        }
+    }
+
     #[test]
     fn chips_are_coloured_by_what_they_are() {
         let of = |designator: &str, pattern: &str| chip_color(WIZARD_CHIP_COLOR, designator, pattern);
